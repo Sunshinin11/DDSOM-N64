@@ -60,18 +60,19 @@ namespace {
             lookup[at]=UINT32_MAX;tombstones++;
         }
         void Rehash(){
-            memset(lookup,0,(count*2)*sizeof(uint32_t));tombstones=0;
+            memset(lookup,0,(mask+1)*sizeof(uint32_t));tombstones=0;
             for(int i=0;i<count;i++)if(tag[i])Put(tag[i],i);
         }
         void Init(int b, int n) {
             bytes = b;
             shift=b==64?6:b==128?7:9;
-            count = n;
-            mask = n * 2 - 1;
+            count = n; // (qualquer tamanho; a tabela de busca e a potencia de 2 acima do dobro)
+            unsigned buckets = 1; while (buckets < unsigned(n) * 2) buckets <<= 1;
+            mask = int(buckets - 1);
             data = static_cast<uint8_t *>(memalign(16, static_cast<size_t>(b) * n));
             tag = new uint32_t[n]();
             used = new uint32_t[n]();
-            lookup = new uint32_t[n*2]();
+            lookup = new uint32_t[buckets]();
             if (b == 128) {
                 opacity = new uint16_t[n * 16];
                 opacityValid = new uint8_t[n]();
@@ -271,11 +272,16 @@ namespace {
         return false;
 #endif
     }
+    // (leituras de tiles em funcoes proprias, por tamanho: o perfil do ares-64 mostra quanto cada deposito le do cartucho)
+    __attribute__((noinline)) void TileDma(void *dst, uint32_t pi, uint32_t n) { dma_read(dst, pi, n); }
+    __attribute__((noinline)) void TileDma8(void *dst, uint32_t pi, uint32_t n) { TileDma(dst, pi, n); }
+    __attribute__((noinline)) void TileDma16(void *dst, uint32_t pi, uint32_t n) { TileDma(dst, pi, n); }
+    __attribute__((noinline)) void TileDma32(void *dst, uint32_t pi, uint32_t n) { TileDma(dst, pi, n); }
     const uint8_t *Fetch(Pool &pool, uint32_t at) {
         unsigned hash=pool.Hash(at+1);auto&cached=pool.hot[hash&63];
         if(cached.key==at+1){pool.used[cached.slot]=g_frame;return pool.data+size_t(cached.slot)*pool.bytes;}
         unsigned bucket=hash&pool.mask;
-        for(unsigned probe=0;probe<unsigned(pool.count*2);probe++,bucket=(bucket+1)&pool.mask){
+        for(unsigned probe=0;probe<unsigned(pool.mask+1);probe++,bucket=(bucket+1)&pool.mask){
             unsigned entry=pool.lookup[bucket];if(!entry)break;
             if(entry==UINT32_MAX)continue;
             unsigned s=entry-1;
@@ -287,13 +293,13 @@ namespace {
         }
         if (++g_fetchSinceCheckpoint >= 96) CheckpointTiles(); // (antes de o menor deposito, de 128, lotar)
         for (int probe = 0; probe < pool.count; probe++) {
-            const unsigned s = (pool.cursor+probe)&(pool.count-1);
+            unsigned s = pool.cursor + unsigned(probe); if (s >= unsigned(pool.count)) s -= unsigned(pool.count);
             if (pool.used[s] < g_frameStart || pool.used[s] <= g_doneSeg) {
-                pool.cursor=(s+1)&(pool.count-1);
+                pool.cursor = s + 1 == unsigned(pool.count) ? 0 : s + 1;
                 uint8_t *dst = pool.data + static_cast<size_t>(s) * pool.bytes;
                 const uint32_t t0 = get_ticks_us();
                 data_cache_hit_invalidate(dst, pool.bytes);
-                dma_read(dst, g_gfxPi + at, pool.bytes);
+                (pool.bytes == 64 ? TileDma8 : pool.bytes == 128 ? TileDma16 : TileDma32)(dst, g_gfxPi + at, pool.bytes);
                 g_stats->uploadUs += get_ticks_us() - t0;
                 g_stats->misses++;
                 if (pool.opacityValid) pool.opacityValid[s] = 0;
@@ -1761,7 +1767,8 @@ void RdpVideoInit(uint32_t gfxPi, size_t gfxSize, const uint8_t *empty) {
     g_gfxSize = gfxSize;
     g_empty = empty;
     g_pool8.Init(64, 512);
-    g_pool16.Init(128, 512); // (512 tiles 16x16 = 64 KB: mais que os de uma tela; a RAM foi para o cache de opcodes)
+    g_pool16.Init(128, 768); // (512 -> 768: na entrada dos 6 herois os tiles 16x16 de sprite nao cabiam em 512 e eram
+                             //  relidos do cartucho todo quadro, ~4400 leituras em 120 quadros; medido no ares-64)
     // Only one plane uses 32x32 tiles. At most 13 by 8 tiles intersect the viewport.
     g_pool32.Init(512, 128);
     g_tlut = static_cast<uint16_t *>(memalign(16, 0xC00 * 2)); // (escrito pela CPU: writeback antes do RDP)

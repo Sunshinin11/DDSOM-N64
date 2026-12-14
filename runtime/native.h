@@ -432,17 +432,18 @@ namespace native {
 #endif
 #endif
 
-    inline uint32_t S8(uint32_t value) {
+    __attribute__((always_inline)) inline uint32_t S8(uint32_t value) {
         return static_cast<uint32_t>(static_cast<int8_t>(value));
     }
-    inline uint32_t S16(uint32_t value) {
+    __attribute__((always_inline)) inline uint32_t S16(uint32_t value) {
         return static_cast<uint32_t>(static_cast<int16_t>(value));
     }
-    // A register's low byte or word replaced
-    inline void Set8(uint32_t &reg, uint32_t value) {
+    // A register's low byte or word replaced (sempre embutido: com -Os o GCC fazia disso uma chamada de 28 bytes, ~450 mil
+    // por 120 quadros na entrada dos herois; o corpo inline e menor que a chamada)
+    __attribute__((always_inline)) inline void Set8(uint32_t &reg, uint32_t value) {
         reg = (reg & 0xFFFFFF00) | (value & 0xFF);
     }
-    inline void Set16(uint32_t &reg, uint32_t value) {
+    __attribute__((always_inline)) inline void Set16(uint32_t &reg, uint32_t value) {
         reg = (reg & 0xFFFF0000) | (value & 0xFFFF);
     }
 

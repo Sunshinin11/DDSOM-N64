@@ -15,6 +15,9 @@ PerfCounters g_perf;
 namespace {uint64_t invalidateTicks=0,dmaTicks=0;}
 void RomCacheReport(){debugf("[DDSOM_DMA_COST] invalidate_us=%llu transfer_us=%llu fills=%lu\n",(unsigned long long)TICKS_TO_US(invalidateTicks),(unsigned long long)TICKS_TO_US(dmaTicks),(unsigned long)(g_romData.misses+g_romOpcodes.misses));}
 
+// (funcao propria: o perfil do ares-64 separa as leituras do cache de ROM das outras)
+__attribute__((noinline)) void RomPageDma(void *dst, uint32_t pi, uint32_t n) { dma_read(dst, pi, n); }
+
 const uint8_t *RomCacheLookup(RomCache &c, uint32_t address, uint32_t page) {
     const uint32_t set = (page ^ (page >> 5) ^ (page >> 10)) & c.setMask;
     const uint32_t key = page + 1;
@@ -37,7 +40,7 @@ const uint8_t *RomCacheLookup(RomCache &c, uint32_t address, uint32_t page) {
     c.mru[set] = static_cast<uint8_t>(victim);
     uint8_t *dst = c.data + (set * RomCache::kWays + victim) * RomCache::kPage;
     uint32_t begin=TICKS_READ();data_cache_hit_invalidate(dst, RomCache::kPage);invalidateTicks+=uint32_t(TICKS_READ()-begin);begin=TICKS_READ();
-    dma_read(dst, c.pi + page * RomCache::kPage, RomCache::kPage);
+    RomPageDma(dst, c.pi + page * RomCache::kPage, RomCache::kPage);
     dmaTicks+=uint32_t(TICKS_READ()-begin);
     tags[victim] = key;
     c.lastPage = page;
