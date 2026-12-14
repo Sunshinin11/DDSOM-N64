@@ -55,7 +55,12 @@ uint16_t ReadNativeJoypad(M68K &c, unsigned port);
 namespace native {
     // Video RAM pages (16 KB) written since a reader (a bit each) last looked: the N64 renderer's plane cache uses it
     // to know a tile map did not change without reading it
-    inline uint8_t g_videoDirty[0x30000 >> 8]; // escritas na RAM de video por bloco de 256 bytes (bits: quem ainda nao viu; NativeBoard::Reset marca tudo)
+#ifdef CPS2RECOMP_COLD_MODULE
+    extern uint8_t g_videoDirty[0x30000 >> 8]; // (um modulo de codigo frio usa o do programa)
+#else
+    inline uint8_t g_videoDirty[0x30000 >> 8];
+#endif
+    // escritas na RAM de video por bloco de 256 bytes (bits: quem ainda nao viu; NativeBoard::Reset marca tudo)
 
 
     constexpr unsigned kMaxDepth = 64;

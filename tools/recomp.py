@@ -28,7 +28,7 @@ ROUTINE_BLOCKS = 600      # a routine takes in at most this many blocks
 FILE_LINES = 12000        # about this many lines to a generated file
 
 
-def find_tables(mem, insns, limit):
+def find_tables(mem, insns, limit, extended=True):
     """Jump tables the compiler's switch idiom leaves: 'move.w T(pc,dN.w),dM' followed by 'jmp T(pc,dM.w)' (or
     'jsr', a call by the table), the table of 16-bit offsets from T. The table runs up to the first place it sends to."""
     found = []
@@ -43,18 +43,197 @@ def find_tables(mem, insns, limit):
         while at + 2 <= end and len(targets) < 512:
             offset = (mem[at] << 8) | mem[at + 1]
             target = base + m68k.sext16(offset)
-            if target & 1 or target < base or target >= limit or target - base > 0x4000:
+            # (offsets go both ways: a table can sit after the code it sends to)
+            if target & 1 or target >= limit or abs(target - base) > 0x4000 or target < 0:
                 break
+            if not extended and target < base:
+                break
+            if extended and m68k.decode(mem, target).text == "?":
+                break  # (not an instruction there: the table ended)
             targets.append(target)
-            end = min(end, target)
+            if target > base:
+                end = min(end, target)
             at += 2
         # (one entry is a table too when it sends to just after itself)
         if len(targets) >= 2 or targets == [base + 2]:
             found += targets
+            continue
+        if not extended:
+            continue
+        # The other idiom: 'jmp T(pc,dN.w)' straight into a table of branches, one per state ('bra.w x' or 'jmp x.w',
+        # 4 bytes; 'bra.s x', 2 bytes; 'jmp x.l', 6 bytes). The table runs while the entries are that branch, and stops
+        # at the first place a branch of it sends to (the code after the table).
+        first = (mem[base] << 8) | mem[base + 1]
+        if first in (0x6000, 0x4EF8):
+            step = 4
+        elif first == 0x4EF9:
+            step = 6
+        elif first & 0xFF00 == 0x6000 and first & 0xFF not in (0, 0xFF):
+            step = 2
+        else:
+            continue
+        at, end, entries = base, limit, []
+        while at + step <= end and len(entries) < 256:
+            word = (mem[at] << 8) | mem[at + 1]
+            if step == 4 and word == 0x6000:
+                target = at + 2 + m68k.sext16((mem[at + 2] << 8) | mem[at + 3])
+            elif step == 4 and word == 0x4EF8:
+                target = m68k.sext16((mem[at + 2] << 8) | mem[at + 3]) & 0xFFFFFF
+            elif step == 6 and word == 0x4EF9:
+                target = int.from_bytes(mem[at + 2:at + 6], "big") & 0xFFFFFF
+            elif step == 2 and word & 0xFF00 == 0x6000 and word & 0xFF not in (0, 0xFF):
+                target = at + 2 + ((word & 0xFF) - 256 if word & 0x80 else word & 0xFF)
+            else:
+                break
+            if target & 1 or target >= limit:
+                break
+            entries.append(at)
+            if target > at:
+                end = min(end, target)
+            at += step
+        found += entries
     return found
 
 
-def discover(mem, entries, limit, tables=True, stop=()):
+def table_entries(mem, base, limit):
+    """What a jump into the table at base can reach: a table of branches ('bra.w'/'jmp x.w' 4 bytes, 'jmp x.l' 6,
+    'bra.s' 2: its entries) or of 16-bit offsets from base (their targets, either way of base). Up to the first place
+    an entry sends to past the table, or the first entry that is neither."""
+    if base & 1 or base + 4 > min(len(mem), limit):
+        return []
+    first = (mem[base] << 8) | mem[base + 1]
+    entries, at, end = [], base, limit
+    if first in (0x6000, 0x4EF8, 0x4EF9) or (first & 0xFF00 == 0x6000 and first & 0xFF not in (0, 0xFF)):
+        step = 4 if first in (0x6000, 0x4EF8) else 6 if first == 0x4EF9 else 2
+        while at + step <= end and len(entries) < 256:
+            word = (mem[at] << 8) | mem[at + 1]
+            if step == 4 and word == 0x6000:
+                target = at + 2 + m68k.sext16((mem[at + 2] << 8) | mem[at + 3])
+            elif step == 4 and word == 0x4EF8:
+                target = m68k.sext16((mem[at + 2] << 8) | mem[at + 3]) & 0xFFFFFF
+            elif step == 6 and word == 0x4EF9:
+                target = int.from_bytes(mem[at + 2:at + 6], "big") & 0xFFFFFF
+            elif step == 2 and word & 0xFF00 == 0x6000 and word & 0xFF not in (0, 0xFF):
+                target = at + 2 + ((word & 0xFF) - 256 if word & 0x80 else word & 0xFF)
+            else:
+                break
+            if target & 1 or target >= limit:
+                break
+            entries.append(at)
+            if target > at:
+                end = min(end, target)
+            at += step
+        return entries
+    while at + 2 <= end and len(entries) < 512:
+        target = base + m68k.sext16((mem[at] << 8) | mem[at + 1])
+        if target & 1 or target >= limit or target < 0 or abs(target - base) > 0x4000:
+            break
+        if m68k.decode(mem, target).text == "?":
+            break
+        entries.append(target)
+        if target > base:
+            end = min(end, target)
+        at += 2
+    return entries if len(entries) >= 2 else []
+
+
+def find_pointer_tables(mem, insns, limit):
+    """Tables of routine addresses read just before an indirect jump: 'movea.l T(pc,dN.w),aK' then 'jmp (aK)', or
+    'lea T(pc),aN' (or 'lea T,aN') .. 'movea.l 0x0(aN,dM.w),aK' .. 'jmp (aK)' (or 'jsr'). Any number of entries (the
+    guesses only take runs of four or more): the table runs while its long words are code addresses."""
+    found = []
+    order = sorted(insns)
+    where = {a: n for n, a in enumerate(order)}
+    rx_jump = re.compile(r"^(jmp|jsr) \((a[0-7])\)$")
+    rx_pc = re.compile(r"^movea\.l \$([0-9A-F]+)\(pc,d[0-7]\.[wl]\),(a[0-7])$")
+    rx_pcw = re.compile(r"^movea\.w \$([0-9A-F]+)\(pc,d[0-7]\.[wl]\),(a[0-7])$")  # (a table of 16-bit addresses)
+    rx_idx = re.compile(r"^movea\.l (?:0x0)?\((a[0-7]),d[0-7]\.[wl]\),(a[0-7])$")
+    rx_lea = re.compile(r"^lea \$([0-9A-F]+)(?:\(pc\))?,(a[0-7])$")
+    rx_regidx = re.compile(r"^(jmp|jsr) (?:0x0)?\((a[0-7]),d[0-7]\.[wl]\)$")
+    for addr in order:
+        m = rx_regidx.match(insns[addr].text)
+        if m:
+            # 'lea T(pc),aN' .. 'jmp 0x0(aN,dM.w)': a table at T (branches or offsets); with 'movea.l 0x0(aN,dX.w),aN'
+            # between, the bases are the long words of the table the lea names, each a table of its own
+            reg, n, through = m.group(2), where[addr], False
+            for back in range(1, 10):
+                if n - back < 0:
+                    break
+                prev = order[n - back]
+                text = insns[prev].text
+                im = rx_idx.match(text)
+                if im and im.group(2) == reg and im.group(1) == reg:
+                    through = True
+                    continue
+                lm = rx_lea.match(text)
+                if lm and lm.group(2) == reg:
+                    table = int(lm.group(1), 16)
+                    if through:
+                        at = table
+                        while at + 4 <= min(len(mem), limit) and at - table < 4 * 256:
+                            v = int.from_bytes(mem[at:at + 4], "big")
+                            if v & 1 or v >= limit or v < 0x400:
+                                break
+                            found += table_entries(mem, v, limit) + table_entries(mem, v + 2, limit)
+                            at += 4
+                    else:
+                        found += table_entries(mem, table, limit)
+                    break
+                if insns[prev].flow not in ("next", "cond", "dbcc"):
+                    break
+            continue
+        m = rx_jump.match(insns[addr].text)
+        if not m:
+            continue
+        reg, table, via = m.group(2), None, None
+        n = where[addr]
+        for back in range(1, 10):
+            if n - back < 0:
+                break
+            prev = order[n - back]
+            text = insns[prev].text
+            if via is None:
+                pm = rx_pc.match(text)
+                if pm and pm.group(2) == reg:
+                    table = int(pm.group(1), 16)
+                    break
+                wm = rx_pcw.match(text)
+                if wm and wm.group(2) == reg:
+                    at = int(wm.group(1), 16)
+                    while at + 2 <= len(mem) and len(found) < 1 << 20 and at - int(wm.group(1), 16) < 512:
+                        v = m68k.sext16((mem[at] << 8) | mem[at + 1]) & 0xFFFFFF
+                        if v & 1 or v < 0x400 or v >= limit or m68k.decode(mem, v).text == "?":
+                            break
+                        found.append(v)
+                        at += 2
+                    break
+                im = rx_idx.match(text)
+                if im and im.group(2) == reg:
+                    via = im.group(1)
+                    continue
+            else:
+                lm = rx_lea.match(text)
+                if lm and lm.group(2) == via:
+                    table = int(lm.group(1), 16)
+                    break
+            if insns[prev].flow not in ("next", "cond", "dbcc"):
+                break
+        if table is None or table & 1 or table + 4 > len(mem):
+            continue
+        at = table
+        while at + 4 <= min(len(mem), limit) and at - table < 4 * 256:
+            v = int.from_bytes(mem[at:at + 4], "big")
+            if v == 0:  # (an empty slot in a table of handlers)
+                at += 4
+                continue
+            if v & 1 or v >= limit or v < 0x400 or m68k.decode(mem, v).text == "?":
+                break
+            found.append(v)
+            at += 4
+    return found
+
+
+def discover(mem, entries, limit, tables=True, stop=(), extended=True):
     """Decodes everything reachable. Returns (insns by address, block starts, call targets). Nothing is followed into
     the places in `stop` (but for the entries)."""
     insns = {}
@@ -97,7 +276,8 @@ def discover(mem, entries, limit, tables=True, stop=()):
                 break
         if not tables:
             break
-        fresh = [t for t in find_tables(mem, insns, limit) if t not in seen_tables]
+        fresh = find_tables(mem, insns, limit, extended) + (find_pointer_tables(mem, insns, limit) if extended else [])
+        fresh = [t for t in fresh if t not in seen_tables]
         if not fresh:
             break
         for t in fresh:
@@ -286,6 +466,9 @@ def directly(insn, mem, nxt):
         return ["c.pc = 0x%Xu;" % nxt, "c.SetSRConst<0x%04X>();" % value, "c.cycles += 16;"]
     return None
 
+# Routine -> unit (0: in the program, n>0: code kept in the ROM as module n, loaded when the game first goes there).
+# Translated code goes directly only to its own unit or to the program; anything else returns to the dispatcher.
+UNIT = {}
 PROMOTE = False
 PROMOTE_ONLY = None  # (with PROMOTE: only these routine heads; None: all)
 
@@ -302,9 +485,14 @@ def emit_routine(out, head, members, blocks, mem, hooks=(), native_time=False):
         """Control to the block at addr"""
         if inside(addr):
             return "GOTO(%s, 0x%Xu);" % (label(addr), addr)
-        if addr in blocks:
+        if addr in blocks and same_unit(blocks[addr].routine):
             return "TAIL(fn_%06X, 0x%Xu);" % (blocks[addr].routine, addr)
         return "LEAVE(0x%Xu);" % addr
+
+    def same_unit(routine):
+        """Translated code here may go straight to routine (same unit, or the program)"""
+        to = UNIT.get(routine, 0)
+        return to == 0 or to == UNIT.get(head, 0)
 
     out.append("void fn_%06X(M68K &c) {" % head)
     # Every table lookup or generated call supplies an exact block address.
@@ -409,7 +597,7 @@ def emit_routine(out, head, members, blocks, mem, hooks=(), native_time=False):
                 ended = True
             elif insn.flow == "call":
                 target = blocks.get(insn.target)
-                if target is None:
+                if target is None or not same_unit(target.routine):
                     out.append("        LEAVE(0x%Xu);" % insn.target)
                 elif inside(nxt):
                     out.append("        CALL(fn_%06X, 0x%Xu, %s, 0x%Xu);" % (target.routine, insn.target, label(nxt), nxt))
@@ -467,6 +655,13 @@ def main():
     ap.add_argument("--guess", default=None,
                     help="also translate code found by looking at the program (guess.py); the guesses are kept in this file")
     ap.add_argument("--data", default=None, help="the program as data (the port writes it beside the program)")
+    ap.add_argument("--cold-out", default=None,
+                    help="with --guess: the code found only by guessing goes here, in groups (gNN/), each to be built as a "
+                         "module the N64 loads from the ROM when the game first goes there; also writes cold_index.bin")
+    ap.add_argument("--cold-test-range", default=None,
+                    help="(teste) LO-HI em hex: rotinas que comecam nessa faixa vao para os grupos frios mesmo sendo vistas, "
+                         "para exercitar a carga dos grupos numa rota que passa por elas")
+    ap.add_argument("--cold-group", type=int, default=1500, help="about this many 68000 instructions to a group")
     ap.add_argument("--list", default=None, help="write the disassembly of everything decoded here")
     ap.add_argument("--hook-sources", default=None,
                     help="the game's sources (folders, with %s between): translated code stops by for a hook wherever they say "
@@ -541,6 +736,9 @@ def main():
 
     insns, starts, calls = discover(mem, entries, limit, not args.no_tables)
     seen = len(insns)
+    # (o que fica na RAM: o codigo que as entradas alcancam com as regras antigas de tabela, como no port de antes;
+    # o resto que as regras novas e os palpites acham vai para os grupos frios)
+    base_insns = set(discover(mem, entries, limit, not args.no_tables, extended=False)[0]) if args.cold_out else set(insns)
     guessed = []
     if args.guess:
         # (guessing takes a minute or two, so the guesses are kept, and made again when the entries change)
@@ -577,12 +775,36 @@ def main():
             with open(path, "w") as f:
                 f.write(text)
 
+    # Cold code: routines none of whose instructions the entries reach (only the guesses do). In the program they would
+    # not fit the N64's memory, so they are kept in groups by address, each a module loaded when the game goes there.
+    cold_groups = []
+    if args.cold_out:
+        assert args.guess, "--cold-out needs --guess"
+        size = 0
+        group = []
+        test_lo, test_hi = (int(v, 16) for v in args.cold_test_range.split("-")) if args.cold_test_range else (0, 0)
+        for head, members in sorted(routines, key=lambda r: r[0]):
+            forced = test_lo <= head < test_hi
+            if head in hooks or (not forced and any(i.addr in base_insns for m in members for i in blocks[m].insns)):
+                continue
+            group.append((head, members))
+            size += sum(len(blocks[m].insns) for m in members)
+            if size >= args.cold_group:
+                cold_groups.append(group)
+                group, size = [], 0
+        if group:
+            cold_groups.append(group)
+        for n, g in enumerate(cold_groups, 1):
+            for head, _ in g:
+                UNIT[head] = n
+    resident = [r for r in routines if UNIT.get(r[0], 0) == 0]
+
     header = ['// Generated by cps2recomp/tools/recomp.py from the game\'s program. Not for the repository.',
               '#include "native.h"', '#include "native_decl.h"', "",
               "using namespace cps2recomp;", "using namespace cps2recomp::native;", ""]
     files = []
     current = list(header)
-    for head, members in routines:
+    for head, members in resident:
         emit_routine(current, head, members, blocks, mem, set(hooks), native_time=args.native_time)
         if len(current) > FILE_LINES:
             files.append(current)
@@ -596,7 +818,7 @@ def main():
     decl += ["void fn_%06X(cps2recomp::M68K &c);" % head for head, _ in routines]
     write("native_decl.h", "\n".join(decl) + "\n")
 
-    order = sorted(blocks)
+    order = sorted(a for a in blocks if UNIT.get(blocks[a].routine, 0) == 0)
     heads = sorted(set(blocks[a].routine for a in order))
     index = {h: i for i, h in enumerate(heads)}
     assert len(heads) < 65536 and all(blocks[a].end - a < 65536 for a in order)
@@ -621,6 +843,52 @@ def main():
     for name in os.listdir(args.out):
         if name.startswith("native_") and name not in written:
             os.remove(os.path.join(args.out, name))
+
+    if args.cold_out:
+        import shutil
+        if os.path.isdir(args.cold_out):
+            shutil.rmtree(args.cold_out)
+        os.makedirs(args.cold_out)
+        index = []
+        for n, g in enumerate(cold_groups, 1):
+            gdir = os.path.join(args.cold_out, "g%02d" % n)
+            os.makedirs(gdir)
+            body = list(header)
+            parts = []
+            for head, members in g:
+                emit_routine(body, head, members, blocks, mem, set(hooks), native_time=args.native_time)
+                if len(body) > FILE_LINES:
+                    parts.append(body)
+                    body = list(header)
+            if len(body) > len(header):
+                parts.append(body)
+            for k, lines in enumerate(parts):
+                text = "\n".join(lines) + "\n"
+                if args.native_time:
+                    text = re.sub(r"c\.cycles\s*\+=\s*[^;]*;", "", text)
+                open(os.path.join(gdir, "cold_%03d.cpp" % k), "w").write(text)
+            gorder = sorted(a for head, members in g for a in members)
+            gheads = [head for head, _ in sorted(g)]
+            gindex = {h: i for i, h in enumerate(gheads)}
+            t = ["// Generated by cps2recomp/tools/recomp.py: the table of cold group %d" % n, '#include "native.h"',
+                 '#include "native_decl.h"', "", "namespace cps2recomp {", ""]
+            t += array("uint32_t", "kAddresses", gorder, "0x%X")
+            t += array("uint16_t", "kRoutineOf", [gindex[blocks[a].routine] for a in gorder], "%d")
+            t += array("uint16_t", "kLengths", [blocks[a].end - a for a in gorder], "%d")
+            t += ["static const NativeFn kRoutines[] = {" + ", ".join("fn_%06X" % h for h in gheads) + "};", "",
+                  "} // namespace cps2recomp", "",
+                  'extern "C" const cps2recomp::NativeCode cold_table = {cps2recomp::kAddresses, cps2recomp::kRoutineOf, '
+                  'cps2recomp::kLengths, cps2recomp::kRoutines, %d, nullptr, 0};' % len(gorder),
+                  "// (no inicio do bloco carregado: onde a tabela esta)",
+                  'extern "C" __attribute__((section(".coldhdr"), used)) const cps2recomp::NativeCode *const cold_entry = &cold_table;']
+            open(os.path.join(gdir, "cold_table.cpp"), "w").write("\n".join(t) + "\n")
+            index += [(a << 8) | n for a in gorder]
+        index.sort()
+        with open(os.path.join(args.cold_out, "cold_index.bin"), "wb") as f:
+            for v in index:
+                f.write(v.to_bytes(4, "big"))
+        print("recomp: %d cold routines in %d groups (%d blocks) -> %s"
+              % (sum(len(g) for g in cold_groups), len(cold_groups), len(index), args.cold_out))
 
     if args.list:
         with open(args.list, "w") as f:

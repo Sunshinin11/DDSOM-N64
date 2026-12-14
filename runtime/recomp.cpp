@@ -13,6 +13,8 @@
 #include "perf_n64.h"
 #ifdef CPS2RECOMP_N64
 #include <n64sys.h>
+#include <debug.h>
+#include "cold_n64.h"
 #include "../port_n64/audio.h"
 #endif
 #include <cstdint>
@@ -69,6 +71,7 @@ namespace {
                 N64_PERF_COUNT(dispatchMiss68);
                 slot.tag = pc + 1;
                 slot.fn = SearchAt(pc);
+                if (!slot.fn) slot.fn = cold::Loaded(pc); // (um grupo de codigo frio ja na RAM)
                 slot.inside = -1;
             }
             return slot;
@@ -124,6 +127,14 @@ namespace {
         return tables;
     }
 } // namespace
+
+#ifdef CPS2RECOMP_N64
+// Um grupo de codigo frio entrou ou saiu de uma vaga: o cache de despacho pode apontar para o que estava la
+void ForgetDispatch() {
+    const Tables &tables = GetTables();
+    for (auto &slot : tables.slots) slot = Tables::Slot{};
+}
+#endif
 
 namespace native {
     void NotHere(M68K &c, uint32_t routine) {
@@ -531,9 +542,20 @@ void M68K::CallGuest(uint32_t address) {
 #ifndef CPS2RECOMP_CHECK
         if (const NativeFn fn = g_inOriginal ? nullptr : tables.At(pc)) {
             depth = 0;
+#ifdef CPS2RECOMP_N64
+            const cold::Pin pin(fn);
+#endif
             fn(*this);
             continue;
         }
+#ifdef CPS2RECOMP_N64
+        if (const NativeFn fn = g_inOriginal ? nullptr : cold::Enter(pc)) {
+            depth = 0;
+            const cold::Pin pin(fn);
+            fn(*this);
+            continue;
+        }
+#endif
 #else
         (void)tables;
 #endif
@@ -602,6 +624,7 @@ void M68K::Run(uint64_t until, Mode mode) {
                 depth = 0;
 #ifdef CPS2RECOMP_N64
                 uint32_t profilePc=pc,profileStart=g_profileNative?TICKS_READ():0;
+                const cold::Pin pin(fn);
 #endif
                 fn(*this); // (which stops by at hooks itself)
 #ifdef CPS2RECOMP_N64
@@ -616,7 +639,17 @@ void M68K::Run(uint64_t until, Mode mode) {
             continue;
         }
 #ifdef CPS2RECOMP_N64
-        fprintf(stderr,"[DDSOM_UNTRANSLATED] pc=%06X\n",pc);abort();
+        if (const NativeFn fn = cold::Enter(pc)) { // codigo frio: o grupo vem da ROM para uma vaga (cold_n64.cpp)
+            depth = 0;
+            const cold::Pin pin(fn);
+            fn(*this);
+            Record(pc);
+            continue;
+        }
+        // Codigo do jogo que nao foi traduzido: para com a tela de erro do libdragon mostrando o endereco (aparece no
+        // console real e no Ares), para que o endereco possa ser acrescentado a port_n64/native_entries.txt.
+        fprintf(stderr,"[DDSOM_UNTRANSLATED] pc=%06X a7=%06X\n",(unsigned)pc,(unsigned)(a[7]&0xFFFFFF));
+        assertf(false,"DDSOM: codigo 68000 nao traduzido\npc=%06X a7=%06X",(unsigned)pc,(unsigned)(a[7]&0xFFFFFF));
 #else
         // Host/reference fallback only.
         do {

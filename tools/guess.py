@@ -125,12 +125,30 @@ class Guesser:
         return found
 
 
+    def constants(self):
+        """Addresses of code written in the code itself ('move.l #x,...', 'lea x,...', 'pea x'): where the game keeps a
+        routine's address in an object (a handler it later calls through a register), when it decodes as a routine"""
+        import re
+        found = []
+        rx = re.compile(r"#\$([0-9A-F]{4,6})\b|^(?:lea|pea) \$([0-9A-F]{4,6})\b")
+        for a, i in list(self.known.items()):
+            for m in rx.finditer(i.text):
+                v = int(m.group(1) or m.group(2), 16)
+                if not (self.low <= v < self.high) or v & 1 or v in self.known or v in self.inside:
+                    continue
+                trial = self.trial(v)
+                if trial is not None:
+                    self.accept(trial)
+                    found.append(v)
+        return found
+
+
 def guess(mem, data, insns, low, high):
     """Entries worth translating from, besides those the game was seen to reach"""
     g = Guesser(mem, data, dict(insns), low, high)
     found = []
     while True:
-        more = g.tables() + g.after()
+        more = g.tables() + g.after() + g.constants()
         if not more:
             break
         found += more

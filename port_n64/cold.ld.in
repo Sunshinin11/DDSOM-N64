@@ -1,0 +1,26 @@
+/* Um grupo de codigo frio do 68000 (runtime/cold_n64.h), ligado para uma vaga fixa no topo da RAM.
+ * O Makefile troca @ADDR@ pelo endereco da vaga e @SLOT@ pelo tamanho dela. O que o grupo chama do programa
+ * vem dos simbolos do ELF do programa (-R); o grupo nao pode ter dados graváveis seus. */
+OUTPUT_FORMAT("elf32-bigmips", "elf32-bigmips", "elf32-littlemips")
+OUTPUT_ARCH(mips)
+ENTRY(cold_entry)
+SECTIONS
+{
+    . = @ADDR@;
+    .cold : {
+        KEEP(*(.coldhdr))
+        *(.text .text.*)
+        *(.rodata .rodata.*)
+        *(.data.rel.ro .data.rel.ro.*)
+        . = ALIGN(16);
+    }
+    .colddata (NOLOAD) : {
+        *(.data .data.* .sdata .sdata.* .lit4 .lit8 .bss .bss.* .sbss .sbss.* COMMON)
+    }
+    /DISCARD/ : {
+        *(.eh_frame*) *(.comment) *(.pdr) *(.gnu.attributes) *(.MIPS.*) *(.reginfo) *(.mdebug*) *(.note*)
+        *(.gcc_except_table*) *(.ctors*) *(.dtors*) *(.init_array*) *(.fini_array*)
+    }
+}
+ASSERT(SIZEOF(.colddata) == 0, "grupo de codigo frio com dados gravaveis proprios");
+ASSERT(SIZEOF(.cold) <= @SLOT@, "grupo de codigo frio maior que a vaga");

@@ -29,6 +29,7 @@
 #endif
 #include "board.h"
 #include "bench_gameplay.h"
+#include "cold_n64.h"
 #include "cart_n64.h"
 #include "perf_n64.h"
 #include "rdp_video.h"
@@ -167,6 +168,8 @@ int main() {
     debug_init_usblog();
 #endif
     dfs_init(DFS_DEFAULT_LOCATION);
+    // (antes do display: as vagas do codigo frio ficam num endereco fixo no topo da RAM, para o qual os grupos foram ligados)
+    cps2recomp::cold::Init();
     resolution_t res = {};
     res.width = 384;
     res.height = 240;
@@ -275,7 +278,11 @@ int main() {
         // Nunca dois quadros seguidos sem desenho: a imagem fica em pelo menos 30 quadros por segundo.
         static bool lastDrawSkipped = false;
         static uint32_t lastIterUs = 0;
-        const bool skipDraw = skipDrawEnabled && !lastDrawSkipped && (int32_t(now-nextLogic)>0 || lastIterUs>logicPeriod);
+        bool forceDraw = false;
+#ifdef DDSOM_FB_DUMP
+        { static const uint32_t kShots[] = {DDSOM_FB_DUMP}; for (uint32_t shot : kShots) if (frames == shot) forceDraw = true; }
+#endif
+        const bool skipDraw = !forceDraw && skipDrawEnabled && !lastDrawSkipped && (int32_t(now-nextLogic)>0 || lastIterUs>logicPeriod);
         lastDrawSkipped = skipDraw;
         uint32_t iterAcquireUs = 0;
         if(skipDraw){skipped++;}
@@ -310,6 +317,23 @@ int main() {
         ddsom::AudioPoll();
         rdpq_detach_cb(FrameDone, fb);   // sem esperar: a tela recebe o quadro quando o RDP terminar
         rspq_flush();
+#ifdef DDSOM_FB_DUMP
+        // (medicao: a imagem de alguns quadros no log, para comparar dois builds pixel a pixel; tools/fb2png.py)
+        {
+            static const uint32_t kShots[] = {DDSOM_FB_DUMP};
+            for (uint32_t shot : kShots) {
+                if (frames != shot) continue;
+                rspq_wait();
+                const uint16_t *px = static_cast<const uint16_t *>(fb->buffer);
+                static char line[16 + 384 * 4 + 2];
+                for (int y = 0; y < int(fb->height); y++) {
+                    int n = snprintf(line, sizeof line, "[fb%lu] %03d ", (unsigned long)shot, y);
+                    for (int x = 0; x < int(fb->width); x++) n += snprintf(line + n, sizeof line - n, "%04x", px[y * (fb->stride / 2) + x]);
+                    debugf("%s\n", line);
+                }
+            }
+        }
+#endif
         sumWait += iterAcquireUs;
         sumScene += st.sceneUs;
         sumRects += st.rects;

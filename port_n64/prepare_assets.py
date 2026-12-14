@@ -28,7 +28,7 @@ def verify_sound_table(snd_dir: Path) -> tuple[int, int, int]:
         music = raw[code * 3 + 2]
         if fid == 0xFFFF:
             continue
-        wav64 = snd_dir / f"s{fid:04X}.wav64"
+        wav64 = snd_dir / f"{fid & 15:X}" / f"s{fid:04X}.wav64"
         if not wav64.is_file() or wav64.stat().st_size == 0:
             raise RuntimeError(f"table.bin code {code:04X} references missing/empty {wav64}")
         refs.add(wav64.name)
@@ -164,10 +164,15 @@ def main():
     convert_wav_dir(str(audioconv64), wav_tmp / "music", snd_dir, 2)
     shutil.rmtree(wav_tmp)
 
+    # 16 subpastas pelo ultimo digito do numero (snd/X/sNNNX.wav64): a busca de um nome no DragonFS e linear por pasta
+    for wav in sorted(snd_dir.glob("s*.wav64")):
+        sub = snd_dir / ("%X" % (int(wav.stem[1:], 16) & 15))
+        sub.mkdir(exist_ok=True)
+        wav.rename(sub / wav.name)
     unique, mus, sfx = verify_sound_table(snd_dir)
     print(f"Verified sound bank: {unique} unique wav64 files ({mus} music codes, {sfx} sfx codes)")
 
-    # 7. Generate native-time recompiled 68000 C++ files for the N64 ROM
+    # 7. Generate native-time recompiled 68000 C++ files for the N64 ROM (resident code + cold groups)
     run([
         sys.executable,
         str(root / "tools" / "recomp.py"),
@@ -177,6 +182,12 @@ def main():
         "--limit", "400000",
         "--hook-sources", "port_n64",
         "--native-time",
+        # Todo o codigo do jogo, nao so o visto nas partidas gravadas: o que so a decodificacao do programa acha
+        # (guess.py) fica na ROM em grupos carregados quando o jogo entra neles (runtime/cold_n64.h)
+        "--data", str(work / "program.bin.data"),
+        "--guess", str(work / "guesses.txt"),
+        "--cold-out", str(work / "cold"),
+        "--cold-group", "1000",  # (~50 KB de MIPS por grupo; a vaga tem 80 KB e o build confere)
     ], cwd=root)
 
     print("Asset preparation complete.")

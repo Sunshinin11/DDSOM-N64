@@ -13,6 +13,8 @@ GEN ?= $(R)/work/ddsom/n64nt
 GENSOUND := $(R)/work/ddsom/n64soundtest
 N64_CXXFLAGS += -std=gnu++20 -Os -DCPS2RECOMP_N64 -DDDSOM_SOUND_115=1 -DDDSOM_NATIVE_BOARD=1 -DDDSOM_NATIVE_TIME=1 -fno-exceptions -Wno-error -fno-strict-aliasing -I$(R)/runtime -I$(R)/machine -I$(GEN)
 N64_CFLAGS += -Wno-error
+# (medicoes: defines extras, ex. DDSOM_EXTRA=-DDDSOM_PLANE_STATS; apagar os .o afetados ao trocar)
+N64_CXXFLAGS += $(DDSOM_EXTRA)
 N64_LDFLAGS += --wrap=audio_write_end
 # Funcoes quentes juntas e sem conflito no cache de instrucoes do VR4300 (16 KB, mapeamento direto): gerado por tools/hot_layout.py
 HOT_LD ?= hot.ld
@@ -20,7 +22,7 @@ HOT_PAD := $(wildcard hotpad.cpp)
 ifneq ($(wildcard $(HOT_LD)),)
 N64_LDFLAGS += --section-ordering-file=$(HOT_LD)
 endif
-CORE := $(R)/machine/m68k.cpp $(R)/machine/eeprom.cpp $(R)/runtime/recomp.cpp $(R)/runtime/game.cpp $(R)/runtime/no_game.cpp
+CORE := $(R)/machine/m68k.cpp $(R)/machine/eeprom.cpp $(R)/runtime/recomp.cpp $(R)/runtime/cold_n64.cpp $(R)/runtime/game.cpp $(R)/runtime/no_game.cpp
 GENSRC := $(wildcard $(GEN)/native_*.cpp)
 NATIVE_SRCS := $(if $(filter 1,$(NATIVE_AUDIO)),audio_native.cpp sound_ei.cpp $(R)/sound/z80.cpp $(R)/runtime/recomp_z80.cpp $(wildcard $(GENSOUND)/z80_*.cpp))
 SRCS := $(HOT_PAD) audio.cpp profile.cpp $(NATIVE_SRCS) save.cpp board.cpp lift_sprites.cpp rom_cache.cpp $(CORE) $(GENSRC)
@@ -32,7 +34,61 @@ vpath %.cpp . $(R)/machine $(R)/runtime $(R)/sound $(GEN) $(GENSOUND)
 all: $(ROM_NAME).z64
 .DEFAULT_GOAL := all
 FS ?= $(if $(filter 1,$(NATIVE_AUDIO)),$(R)/work/ddsom/n64fs_test,$(R)/work/ddsom/n64fs_native)
+# Codigo frio do 68000 (runtime/cold_n64.h): as rotinas que so a decodificacao do programa achou, em grupos que ficam na
+# ROM e vao para uma de duas vagas fixas no topo da RAM quando o jogo entra neles. Cada grupo e ligado para as duas
+# vagas, contra os simbolos do ELF deste ROM (os enderecos do programa mudam de um ROM para outro), entao cada ROM
+# tem o seu sistema de arquivos: links para os arquivos comuns ($(FS)) e os grupos dele.
+COLD_DIR ?= $(R)/work/ddsom/cold
+COLD_NM = $(N64_GCCPREFIX_TRIPLET)nm
+COLD_GROUPS := $(sort $(notdir $(wildcard $(COLD_DIR)/g[0-9][0-9])))
+COLD_SLOT_BYTES := 0x11000
+COLD_SLOT_ADDR := 0xFFFFFFFF807CE000 0xFFFFFFFF807DF000
+COLD_FS := $(BUILD_DIR)/fs_$(ROM_NAME)
+COLD_SRCS := $(foreach g,$(COLD_GROUPS),$(wildcard $(COLD_DIR)/$(g)/*.cpp))
+COLD_OBJS := $(patsubst $(COLD_DIR)/%.cpp,$(BUILD_DIR)/cold/%.o,$(COLD_SRCS))
+COLD_BLOBS := $(foreach g,$(COLD_GROUPS),$(COLD_FS)/cold/$(g)_0.bin $(COLD_FS)/cold/$(g)_1.bin)
+COLD_EXTERNS := $(BUILD_DIR)/$(ROM_NAME)_cold.externs
+$(BUILD_DIR)/cold/%.o: $(COLD_DIR)/%.cpp
+	@mkdir -p $(dir $@)
+	@echo "    [COLD] $<"
+	$(CXX) -c -MMD $(CXXFLAGS) -G 0 -DCPS2RECOMP_COLD_MODULE -o $@ $<
+# (o que os grupos usam do programa: o ligador nao pode jogar fora)
+$(COLD_EXTERNS): $(COLD_OBJS)
+	@echo "    [EXTERNS] $@"
+	$(COLD_NM) -u $^ | awk 'NF==2{print $$2}' | sort -u > $@.u
+	$(COLD_NM) --defined-only $^ | awk 'NF==3{print $$3}' | sort -u > $@.d
+	comm -23 $@.u $@.d | awk 'BEGIN{printf "EXTERN("} {printf " %s", $$0} END{print " )"}' > $@
+	rm -f $@.u $@.d
+# (a lista dos arquivos entra na dependencia: mover ou renomear um arquivo, sem mudar a data, refaz os links)
+COLD_FS_LIST := $(BUILD_DIR)/fs_$(ROM_NAME).list
+$(shell mkdir -p $(BUILD_DIR) && find $(FS) -type f | sort > $(COLD_FS_LIST).new && \
+	(cmp -s $(COLD_FS_LIST).new $(COLD_FS_LIST) || mv $(COLD_FS_LIST).new $(COLD_FS_LIST)); rm -f $(COLD_FS_LIST).new)
+$(BUILD_DIR)/fs_$(ROM_NAME).stamp: $(shell find $(FS) -type f) $(COLD_FS_LIST)
+	rm -rf $(COLD_FS)
+	mkdir -p $(COLD_FS)
+	cp -rs $(abspath $(FS))/. $(COLD_FS)/
+	touch $@
+$(COLD_FS)/cold/index.bin: $(COLD_DIR)/cold_index.bin $(BUILD_DIR)/fs_$(ROM_NAME).stamp
+	@mkdir -p $(dir $@)
+	cp $< $@
+define COLD_GROUP
+$(COLD_FS)/cold/$(1)_$(2).bin: $(filter $(BUILD_DIR)/cold/$(1)/%,$(COLD_OBJS)) $(BUILD_DIR)/$(ROM_NAME).elf cold.ld.in $(BUILD_DIR)/fs_$(ROM_NAME).stamp
+	@mkdir -p $$(dir $$@)
+	@echo "    [COLDLD] $$@"
+	sed -e 's/@ADDR@/$(3)/' -e 's/@SLOT@/$(COLD_SLOT_BYTES)/' cold.ld.in > $(BUILD_DIR)/cold/$(1)_$(2).ld
+	$(N64_LD) -G 0 --gc-sections --no-undefined -T $(BUILD_DIR)/cold/$(1)_$(2).ld -R $(BUILD_DIR)/$(ROM_NAME).elf \
+		-o $(BUILD_DIR)/cold/$(1)_$(2).elf $(filter $(BUILD_DIR)/cold/$(1)/%,$(COLD_OBJS))
+	$(N64_OBJCOPY) -O binary -j .cold $(BUILD_DIR)/cold/$(1)_$(2).elf $$@
+endef
+$(foreach g,$(COLD_GROUPS),$(eval $(call COLD_GROUP,$(g),0,$(word 1,$(COLD_SLOT_ADDR))))$(eval $(call COLD_GROUP,$(g),1,$(word 2,$(COLD_SLOT_ADDR)))))
+ifneq ($(COLD_GROUPS),)
+N64_MKDFS_ROOT = $(COLD_FS)
+$(BUILD_DIR)/$(ROM_NAME).dfs: $(BUILD_DIR)/fs_$(ROM_NAME).stamp $(COLD_FS)/cold/index.bin $(COLD_BLOBS)
+$(BUILD_DIR)/$(ROM_NAME).elf: $(COLD_EXTERNS)
+else
 N64_MKDFS_ROOT = $(FS)
+endif
+-include $(COLD_OBJS:.o=.d)
 $(BUILD_DIR)/$(ROM_NAME).dfs: $(shell find $(FS) -type f)
 $(BUILD_DIR)/$(ROM_NAME).elf: $(OBJS) $(wildcard $(HOT_LD))
 $(ROM_NAME).z64: N64_ROM_TITLE = "DDSOM Native Test"
