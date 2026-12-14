@@ -27,7 +27,11 @@ GENSRC := $(wildcard $(GEN)/native_*.cpp)
 NATIVE_SRCS := $(if $(filter 1,$(NATIVE_AUDIO)),audio_native.cpp sound_ei.cpp $(R)/sound/z80.cpp $(R)/runtime/recomp_z80.cpp $(wildcard $(GENSOUND)/z80_*.cpp))
 SRCS := $(HOT_PAD) audio.cpp profile.cpp $(NATIVE_SRCS) save.cpp board.cpp lift_sprites.cpp rom_cache.cpp $(CORE) $(GENSRC)
 RDP_OBJ := $(BUILD_DIR)/rdp_video_$(VIDEO_OPT).o
-MAIN_OBJ := $(BUILD_DIR)/main_p$(PROFILE)_b$(BENCH_FRAMES)_h$(HUD)$(if $(SAMPLE_FROM),_s$(SAMPLE_FROM))$(if $(DRAW_ALL),_d).o
+MAIN_OBJ := $(BUILD_DIR)/main_p$(PROFILE)_b$(BENCH_FRAMES)_h$(HUD)$(if $(SAMPLE_FROM),_s$(SAMPLE_FROM))$(if $(DRAW_ALL),_d)$(if $(DDSOM_EXTRA),_x$(shell echo '$(DDSOM_EXTRA)' | md5sum | cut -c1-8)).o
+# (as ROMs de medicao com opcoes diferentes tem o mesmo nome: quando a variante muda, o ELF e ligado de novo, senao o
+#  make podia entregar a ROM da variante anterior)
+VARIANT_FILE := $(BUILD_DIR)/$(ROM_NAME).variant
+$(shell mkdir -p $(BUILD_DIR); echo '$(PROFILE) $(BENCH_FRAMES) $(HUD) $(SAMPLE_FROM) $(DRAW_ALL) $(DDSOM_EXTRA) $(FAST_NATIVE) $(O2_NATIVE)' | cmp -s - $(VARIANT_FILE) || echo '$(PROFILE) $(BENCH_FRAMES) $(HUD) $(SAMPLE_FROM) $(DRAW_ALL) $(DDSOM_EXTRA) $(FAST_NATIVE) $(O2_NATIVE)' > $(VARIANT_FILE))
 SELECT_OBJ := $(BUILD_DIR)/audio_select_n$(NATIVE_AUDIO).o
 OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(notdir $(SRCS))) $(MAIN_OBJ) $(SELECT_OBJ) $(RDP_OBJ) $(BUILD_DIR)/rsp_tiles.o
 vpath %.cpp . $(R)/machine $(R)/runtime $(R)/sound $(GEN) $(GENSOUND)
@@ -90,7 +94,7 @@ N64_MKDFS_ROOT = $(FS)
 endif
 -include $(COLD_OBJS:.o=.d)
 $(BUILD_DIR)/$(ROM_NAME).dfs: $(shell find $(FS) -type f)
-$(BUILD_DIR)/$(ROM_NAME).elf: $(OBJS) $(wildcard $(HOT_LD))
+$(BUILD_DIR)/$(ROM_NAME).elf: $(OBJS) $(wildcard $(HOT_LD)) $(VARIANT_FILE)
 $(ROM_NAME).z64: N64_ROM_TITLE = "DDSOM Native Test"
 $(ROM_NAME).z64: N64_ROM_SAVETYPE = eeprom4k
 $(ROM_NAME).z64: $(BUILD_DIR)/$(ROM_NAME).dfs
@@ -112,6 +116,9 @@ $(BUILD_DIR)/audio_native.o $(BUILD_DIR)/sound_ei.o $(BUILD_DIR)/recomp_z80.o $(
 # (cada arquivo com a RAM embutida cresce ~55 KB de codigo; com seis, faltou RAM para o cache dos cenarios)
 HOT_NATIVE := $(addprefix $(BUILD_DIR)/,native_023.o native_009.o)
 $(HOT_NATIVE): N64_CXXFLAGS += -DDDSOM_FAST_RAM
+# (medicao: arquivos extras com a RAM embutida e/ou -O2, ex. make FAST_NATIVE="native_000.o" O2_NATIVE="native_023.o")
+$(addprefix $(BUILD_DIR)/,$(FAST_NATIVE)): N64_CXXFLAGS += -DDDSOM_FAST_RAM
+$(addprefix $(BUILD_DIR)/,$(O2_NATIVE)): N64_CXXFLAGS += -O2
 .PHONY: all
 
 
