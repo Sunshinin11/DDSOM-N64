@@ -219,7 +219,11 @@ int main() {
     unsigned cacheWaits = 0, cacheWaitUs = 0, descriptors = 0, backgroundUs = 0;
     uint32_t phQueue = 0, phOwner = 0, phSprite = 0, phQueued = 0, phResolved = 0, phDrawn = 0, phPrep = 0, phTouch = 0, phBlitCache = 0, phPlaneTiles = 0;
     unsigned minHeap = UINT32_MAX, maxOwnership = 0, ownershipFallbacks = 0;
+#ifdef DDSOM_DRAW_ALL // (medicao A/B: todo quadro desenhado, para as duas versoes fazerem exatamente o mesmo trabalho)
+    bool skipDrawEnabled = false;
+#else
     bool skipDrawEnabled = true;
+#endif
     bool tlutMap = true, tmemCache = DDSOM_PROFILE!=8;
 
     for (;;) {
@@ -410,12 +414,13 @@ int main() {
         }
 #if DDSOM_BENCH_FRAMES
 #ifndef DDSOM_SAMPLE_FROM
-#define DDSOM_SAMPLE_FROM 2880 // (o trecho de jogo do percurso 13)
+#define DDSOM_SAMPLE_FROM 0 // (0: sem amostragem; o timer de 10 kHz e o perfil por rotina custam ~25% da CPU e
+                            // falseiam a medicao, entao so com SAMPLE_FROM=N no make)
 #endif
 #ifndef DDSOM_SAMPLE_TO
 #define DDSOM_SAMPLE_TO DDSOM_BENCH_FRAMES
 #endif
-        if (frames == DDSOM_SAMPLE_FROM) {
+        if (DDSOM_SAMPLE_FROM && frames == DDSOM_SAMPLE_FROM) {
             static bool started = false;
             if (!started) { started = true; timer_init(); new_timer(TICKS_FROM_US(97), TF_CONTINUOUS, SampleTimer); g_sampling = true; }
             g_profileNative = true; // (o perfil por rotina do jogo so nesta janela)

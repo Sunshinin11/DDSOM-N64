@@ -27,7 +27,7 @@ GENSRC := $(wildcard $(GEN)/native_*.cpp)
 NATIVE_SRCS := $(if $(filter 1,$(NATIVE_AUDIO)),audio_native.cpp sound_ei.cpp $(R)/sound/z80.cpp $(R)/runtime/recomp_z80.cpp $(wildcard $(GENSOUND)/z80_*.cpp))
 SRCS := $(HOT_PAD) audio.cpp profile.cpp $(NATIVE_SRCS) save.cpp board.cpp lift_sprites.cpp rom_cache.cpp $(CORE) $(GENSRC)
 RDP_OBJ := $(BUILD_DIR)/rdp_video_$(VIDEO_OPT).o
-MAIN_OBJ := $(BUILD_DIR)/main_p$(PROFILE)_b$(BENCH_FRAMES)_h$(HUD).o
+MAIN_OBJ := $(BUILD_DIR)/main_p$(PROFILE)_b$(BENCH_FRAMES)_h$(HUD)$(if $(SAMPLE_FROM),_s$(SAMPLE_FROM))$(if $(DRAW_ALL),_d).o
 SELECT_OBJ := $(BUILD_DIR)/audio_select_n$(NATIVE_AUDIO).o
 OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(notdir $(SRCS))) $(MAIN_OBJ) $(SELECT_OBJ) $(RDP_OBJ) $(BUILD_DIR)/rsp_tiles.o
 vpath %.cpp . $(R)/machine $(R)/runtime $(R)/sound $(GEN) $(GENSOUND)
@@ -99,7 +99,7 @@ $(RDP_OBJ): rdp_video.cpp
 	$(CXX) -c $(CXXFLAGS) -$(VIDEO_OPT) -o $@ $<
 $(MAIN_OBJ): main.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) -c $(CXXFLAGS) -DDDSOM_PROFILE=$(PROFILE) -DDDSOM_BENCH_FRAMES=$(BENCH_FRAMES) -DDDSOM_HUD=$(HUD) $(if $(SAMPLE_FROM),-DDDSOM_SAMPLE_FROM=$(SAMPLE_FROM) -DDDSOM_SAMPLE_TO=$(SAMPLE_TO)) -o $@ $<
+	$(CXX) -c $(CXXFLAGS) -DDDSOM_PROFILE=$(PROFILE) -DDDSOM_BENCH_FRAMES=$(BENCH_FRAMES) -DDDSOM_HUD=$(HUD) $(if $(DRAW_ALL),-DDDSOM_DRAW_ALL) $(if $(SAMPLE_FROM),-DDDSOM_SAMPLE_FROM=$(SAMPLE_FROM) -DDDSOM_SAMPLE_TO=$(SAMPLE_TO)) -o $@ $<
 $(SELECT_OBJ): audio_select.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) -c $(CXXFLAGS) -DDDSOM_WITH_NATIVE_AUDIO=$(NATIVE_AUDIO) -o $@ $<
