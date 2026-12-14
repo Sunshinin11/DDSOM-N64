@@ -471,6 +471,7 @@ def directly(insn, mem, nxt):
 UNIT = {}
 PROMOTE = False
 PROMOTE_ONLY = None  # (with PROMOTE: only these routine heads; None: all)
+PROMOTE_MAX, PROMOTE_MIN = 6, 3
 
 
 def emit_routine(out, head, members, blocks, mem, hooks=(), native_time=False):
@@ -620,25 +621,51 @@ def emit_routine(out, head, members, blocks, mem, hooks=(), native_time=False):
     out.append("}")
     out.append("")
     if PROMOTE and (PROMOTE_ONLY is None or head in PROMOTE_ONLY):
+        # d0-d7/a0-a7 in locals for the whole routine. The machine's copy is written back only where something else can
+        # read it (calls of other routines, hooks, traps, status register changes, leaving), and only the registers the
+        # routine writes (the others are still equal to the machine's); after a call everything it uses is read again.
+        # Every way out goes to one exit at the end of the routine (EXIT_AT), so the stores are there once.
         import re as _re
         body = out[first_line:]
         text = "\n".join(body)
-        used = sorted(set(_re.findall(r"c\.([da])\[(\d)\]", text)))
+        reg = r"c\.([da])\[([0-7])\]"
+        # Only the most used registers of the routine (PROMOTE_MAX): the MIPS keeps about 8 values across the calls the
+        # code makes all the time (memory access); more than that went to the stack, and the entry/exit copies of
+        # little-used registers cost more than they save (measured on ares-64: 16 registers made the logic 45% slower)
+        counts = {}
+        for u in _re.findall(reg, text):
+            counts[u] = counts.get(u, 0) + 1
+        used = sorted(u for u in sorted(counts, key=lambda u: -counts[u])[:PROMOTE_MAX] if counts[u] >= PROMOTE_MIN)
+        reg = r"c\.(?=(?:%s))([da])\[([0-7])\]" % "|".join(r"%s\[%s\]" % u for u in used) if used else r"(?!x)x"
+        written = set()
+        for m in _re.finditer(reg, text):
+            before = text[max(0, m.start() - 12):m.start()]
+            after = text[m.end():m.end() + 4]
+            if (_re.match(r"\s*(=(?!=)|\+=|-=|\|=|&=|\^=|<<=|>>=|\+\+|--)", after)
+                    or _re.search(r"(Set8|Set16|swap)\(\s*$", before) or _re.search(r"&\s*$", before)
+                    or _re.search(r"swap\([^)]*,\s*$", text[max(0, m.start() - 40):m.start()])):
+                written.add((m.group(1), m.group(2)))
         names = ["%s%s" % u for u in used]
-        text = _re.sub(r"c\.([da])\[(\d)\]", r"r_\1\2", text)
-        text = _re.sub(r"(?m)^(\s*)return;", r"\1{ SPILL_REGS(); return; }", text)
-        pro = ["#undef SPILL_REGS", "#undef RELOAD_REGS",
-               "#define SPILL_REGS() do { %s } while (0)" % " ".join("c.%s[%s] = r_%s;" % (n[0], n[1], n) for n in names),
-               "#define RELOAD_REGS() do { %s } while (0)" % " ".join("r_%s = c.%s[%s];" % (n, n[0], n[1]) for n in names)]
+        wnames = ["%s%s" % u for u in used if u in written]
+        if used:
+            text = _re.sub(reg, r"r_\1\2", text)
+        text = _re.sub(r"(?m)^(\s*)return;", r"\1goto L_exit;", text)
+        pro = ["#undef SPILL_REGS", "#undef RELOAD_REGS", "#undef EXIT_AT",
+               "#define SPILL_REGS() do { %s } while (0)" % " ".join("c.%s[%s] = r_%s;" % (n[0], n[1], n) for n in wnames),
+               "#define RELOAD_REGS() do { %s } while (0)" % " ".join("r_%s = c.%s[%s];" % (n, n[0], n[1]) for n in names),
+               "#define EXIT_AT(address) do { c.pc = (address); goto L_exit; } while (0)"]
         lines = text.split("\n")
-        # (the header line, then the registers in locals, then the rest)
+        # (the header line, then the registers in locals, then the rest; the exit just before the closing brace)
         decl = ["    uint32_t %s;" % " ".join("r_%s = c.%s[%s]," % (n, n[0], n[1]) for n in names).rstrip(",")] if names else []
+        end = max(i for i, l in enumerate(lines) if l == "}")
+        lines[end:end] = ["L_exit:", "    SPILL_REGS();", "    return;"]
         out[first_line:] = pro + [lines[0]] + decl + lines[1:]
         out.append("#undef SPILL_REGS")
         out.append("#undef RELOAD_REGS")
+        out.append("#undef EXIT_AT")
         out.append("#define SPILL_REGS()")
         out.append("#define RELOAD_REGS()")
-
+        out.append("#define EXIT_AT(address) do { SPILL_REGS(); c.pc = (address); return; } while (0)")
 
 def main():
     ap = argparse.ArgumentParser()
@@ -648,6 +675,8 @@ def main():
     ap.add_argument("--limit", default=None, help="the end of the code (hex); default: the whole program")
     ap.add_argument("--native-time", action="store_true", help="no 68000 cycle accounting in the generated code")
     ap.add_argument("--promote-regs", action="store_true", help="d0-d7/a0-a7 in locals within a routine (saved where it leaves, calls, or runs a hook)")
+    ap.add_argument("--promote-max", type=int, default=6, help="with --promote-regs: at most this many registers a routine")
+    ap.add_argument("--promote-min", type=int, default=3, help="with --promote-regs: only registers used at least this often")
     ap.add_argument("--promote-only", default=None,
                     help="with --promote-regs: only the routines listed in this file (hex addresses, one a line); "
                          "promoting every routine makes the code too big for the N64's memory")
@@ -675,6 +704,8 @@ def main():
 
     global PROMOTE, PROMOTE_ONLY
     PROMOTE = args.promote_regs
+    global PROMOTE_MAX, PROMOTE_MIN
+    PROMOTE_MAX, PROMOTE_MIN = args.promote_max, args.promote_min
     PROMOTE_ONLY = None
     if args.promote_only:
         PROMOTE_ONLY = {int(v.split("#")[0], 16) for v in open(args.promote_only) if v.split("#")[0].strip()}

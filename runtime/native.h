@@ -462,13 +462,20 @@ namespace native {
 // (the routine's registers kept in locals by the translator: written back to the machine where the routine leaves, calls or runs a hook)
 #define SPILL_REGS()
 #define RELOAD_REGS()
+// Leaving the routine with the machine's registers up to date. A routine with the 68000's registers in locals
+// (recomp.py --promote-regs) redefines it as a jump to its one exit, which writes them back (one copy of the stores per
+// routine, not one per block)
+#define EXIT_AT(address)                                                                                               \
+    do {                                                                                                               \
+        SPILL_REGS();                                                                                                  \
+        c.pc = address;                                                                                                \
+        return;                                                                                                        \
+    } while (0)
 // The start of a block: time is checked here, and nowhere else
 #define BLOCK(label, address)                                                                                          \
     label:                                                                                                             \
     if (BLOCK_TICK(c) >= c.budget) {                                                                                        \
-        SPILL_REGS();                                                                                                  \
-        c.pc = address;                                                                                                \
-        return;                                                                                                        \
+        EXIT_AT(address);                                                                                              \
     }
 // A block the game's sources have a hook at (lift.h)
 #define HOOK(address)                                                                                                  \
@@ -478,12 +485,7 @@ namespace native {
     }                                                                                                                  \
     RELOAD_REGS();
 // Leaving the routine for the block at `address`
-#define LEAVE(address)                                                                                                 \
-    do {                                                                                                               \
-        SPILL_REGS();                                                                                                  \
-        c.pc = address;                                                                                                \
-        return;                                                                                                        \
-    } while (0)
+#define LEAVE(address) EXIT_AT(address)
 
 #ifdef CPS2RECOMP_CHECK
 // (the check build runs one block per call)
