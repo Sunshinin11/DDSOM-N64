@@ -1,3 +1,4 @@
+#include <cstring>
 // Shadow over Mystara para Nintendo 64: o port nativo.
 // O codigo do jogo (o programa do 68000, traduzido para MIPS) roda sobre a placa nativa (board.cpp): memoria e
 // registradores como dados, o vblank uma vez por frame e o frame encerrado quando o agendador do jogo fica ocioso.
@@ -268,6 +269,16 @@ int main() {
         {
             uint64_t audioBefore=ddsom::AudioTimeTicks();
             uint32_t t0=get_ticks_us();board->RunFrame();uint32_t dt=get_ticks_us()-t0;
+#ifdef DDSOM_STATE_HASH // (verificacao do tradutor: o estado inteiro do jogo a cada quadro de logica, para comparar dois builds)
+            {
+                uint32_t h = 2166136261u;
+                auto mix = [&](const uint8_t *p, size_t n) { for (size_t i = 0; i < n; i += 4) { uint32_t w; memcpy(&w, p + i, 4); h = (h ^ w) * 16777619u; } };
+                mix(board->ram, sizeof board->ram); mix(board->videoRam, sizeof board->videoRam); mix(&board->objectRam[0][0], sizeof board->objectRam);
+                for (int r = 0; r < 8; r++) { h = (h ^ board->cpu.d[r]) * 16777619u; h = (h ^ board->cpu.a[r]) * 16777619u; }
+                h = (h ^ board->cpu.pc) * 16777619u;
+                debugf("[STATE] f=%lu h=%08lx\n", (unsigned long)frames, (unsigned long)h);
+            }
+#endif
             uint32_t audioInside=TICKS_TO_US(ddsom::AudioTimeTicks()-audioBefore);pureLogic+=dt>audioInside?dt-audioInside:0;
             sumLogic+=dt;if(dt>maxLogic)maxLogic=dt;logicFrames++;winLogic++;nextLogic+=logicPeriod;
             uint8_t request[16];t0=get_ticks_us();
