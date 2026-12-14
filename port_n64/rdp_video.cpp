@@ -119,6 +119,17 @@ namespace {
     uint32_t g_claimed[kH][kW/32];
     uint32_t g_rowGen[kH], g_rowGenNow = 0; // linha y de g_claimed/g_priority ja zerada neste quadro quando g_rowGen[y]==g_rowGenNow
     uint8_t g_spriteCells[(kW/8)*(kH/8)];
+    // Plano guardado em cache e sprites de prioridade irregular: a imagem sai do cache, e uma segunda passada so calcula os
+    // bits de opacidade do plano (g_priority), e so nos tiles que encostam em celulas de sprite (sem comandos de desenho)
+    bool g_bitsOnly = false;
+    int g_bandFrom = 0, g_bandTo = kH; // (Scroll desenha so as linhas da tela [g_bandFrom, g_bandTo))
+    bool SpriteCovered(int x, int y, int w, int h) {
+        int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y, x1 = x + w > kW ? kW : x + w, y1 = y + h > kH ? kH : y + h;
+        for (int gy = y0 / 8; gy < (y1 + 7) / 8; gy++)
+            for (int gx = x0 / 8; gx < (x1 + 7) / 8; gx++)
+                if (g_spriteCells[gy * (kW / 8) + gx]) return true;
+        return false;
+    }
     unsigned g_priorityMark=0;
     constexpr unsigned kResolvedSlots = 128;
     alignas(16) uint8_t g_resolved[kResolvedSlots][128];
@@ -422,6 +433,7 @@ namespace {
         static unsigned service=0;if((++service&31)==0)ddsom::AudioPoll();
 #endif
         PriorityBits(tex, stride, x, y, w, h, s0, t0, flipX, flipY);
+        if (g_bitsOnly) return;
         BlitCommands(tex, tw, th, stride, group, x, y, w, h, s0, t0, flipX, flipY);
     }
     void PriorityBits(const uint8_t *tex, int stride, int x, int y, int w, int h, int s0, int t0, bool flipX, bool flipY) {
@@ -622,6 +634,7 @@ struct N64Video {
                 }
                 band = n;
             }
+            if (ly + band <= g_bandFrom || ly >= g_bandTo) { ly += band; continue; }
             const uint32_t row = y >> shift;
             const uint32_t firstX = (static_cast<uint32_t>(kFirstColumn) + sx) & mapMask;
             int out = -static_cast<int>(firstX & (size - 1));
@@ -642,6 +655,7 @@ struct N64Video {
                 uint32_t code = W16(&map[index * 4]);
                 const uint16_t attr = W16(&map[index * 4 + 2]);
 #endif
+                if (g_bitsOnly && !SpriteCovered(out, ly, size, band)) continue;
                 const bool flipX = attr & 0x20, flipY = attr & 0x40;
                 const int group = static_cast<int>(attr & 0x1F) + group0;
                 const int t0 = flipY ? size - l0 - band : l0;
@@ -1044,6 +1058,118 @@ struct N64Video {
         g_psFrames[which]++;
     }
 #endif
+    // ===== Plano 0 (tiles 8x8) em faixas =====
+    // O cache de tela inteira do plano 0 (172 KB) nao cabe na RAM; no jogo esse plano e o painel (linhas 0-2 e 25-27 da
+    // tela), que quase nao muda. Seis superficies de 384x8 (6 KB cada, reservadas no inicio) guardam linhas de tiles da
+    // tela; uma linha so e redesenhada quando o conteudo dela muda (rolagem, mapa, paleta), e uma superficie passa para
+    // outra linha quando a sua nao foi usada no quadro. Sem superficie livre, a linha e desenhada tile a tile, como
+    // antes. Tile a tile, o painel custava ~3,3 ms por quadro (medido no ares-64).
+    static constexpr int kStrips = kH / 8, kStripSlots = 6;
+    struct Strip { // (zerado por ser estatico)
+        surface_t surf;
+        uint32_t key, used;
+        int row; // (linha de tiles da tela guardada aqui; -1: nenhuma)
+        bool valid;
+    };
+    static inline Strip g_strips[kStripSlots];
+    static inline int8_t g_stripOf[kStrips];
+    static inline uint32_t g_stripFrame = 0, g_stripRenders = 0, g_stripHits = 0;
+    static void StripInit() {
+        for (int b = 0; b < kStrips; b++) g_stripOf[b] = -1;
+        for (int k = 0; k < kStripSlots; k++) { g_strips[k].surf = surface_alloc(FMT_RGBA16, kW, 8); g_strips[k].row = -1; }
+    }
+    static void StripRowDirect(NativeBoard &v, int b, unsigned mark) {
+        ResetGpuState(); // (a copia de uma faixa antes deixou o RDP no modo de copia: os tiles precisam do modo normal)
+        g_priorityMark = mark;
+        g_bandFrom = b * 8; g_bandTo = b * 8 + 8;
+        Scroll(v, 0);
+        g_bandFrom = 0; g_bandTo = kH;
+        g_priorityMark = 0;
+    }
+    static bool StripPlane0(NativeBoard &v) {
+        if (!g_strips[0].surf.buffer) return false;
+        const uint16_t *a = v.cpsA;
+        const uint8_t *vram = v.videoRam;
+        const uint32_t scrollX = a[kScroll1X], scrollY = a[kScroll1X + 1];
+        if (((kFirstLine + scrollY) & 7) != 0) return false; // (linhas de tiles fora das linhas da tela: tile a tile)
+        const uint32_t base = (static_cast<uint32_t>(a[kScroll1Base]) * 256) & ~0x3FFFu & 0x3FFFF;
+        const uint8_t *map = &vram[base];
+        const uint32_t firstX = (static_cast<uint32_t>(kFirstColumn) + scrollX) & 511;
+        const unsigned mark = g_priorityMark;
+        g_priorityMark = 0;
+        ++g_stripFrame;
+        for (int b = 0; b < kStrips; b++) {
+            const uint32_t row = (((static_cast<uint32_t>(b * 8 + kFirstLine) + scrollY) & 511) >> 3);
+            uint32_t key = 2166136261u;
+            auto mix = [&](uint32_t w) { key = (key ^ w) * 16777619u; };
+            mix(firstX); mix(g_planePalVersion[0]);
+            bool any = false;
+            uint32_t column = firstX >> 3;
+            for (int out = -static_cast<int>(firstX & 7); out < kW; out += 8, column = (column + 1) & 63) {
+                const uint32_t index = (row & 0x1F) + (column << 5) + ((row & 0x20) << 6);
+                const uint32_t entry = uint32_t(W16(&map[index * 4])) << 16 | W16(&map[index * 4 + 2]);
+                const uint32_t at = 0x800000u + (entry >> 16) * 64;
+                if (at + 64 > g_gfxSize || Empty(at, 64, (column & 1) ? 1 : 0)) continue;
+                any = true;
+                mix(entry); mix(uint32_t(out));
+            }
+            int k = g_stripOf[b];
+            if (!any) { // (linha vazia: a superficie fica livre)
+                if (k >= 0) { g_strips[k].row = -1; g_strips[k].valid = false; g_stripOf[b] = -1; }
+                continue;
+            }
+            if (k < 0) { // (uma superficie livre, ou a que nao foi usada ha mais tempo, fora deste quadro)
+                int best = -1;
+                for (int n = 0; n < kStripSlots; n++) {
+                    const Strip &c = g_strips[n];
+                    if (c.row >= 0 && c.used == g_stripFrame) continue;
+                    if (best < 0 || (c.row < 0 && g_strips[best].row >= 0) ||
+                        ((c.row < 0) == (g_strips[best].row < 0) && c.used < g_strips[best].used)) best = n;
+                }
+                if (best < 0) { StripRowDirect(v, b, mark); continue; }
+                if (g_strips[best].row >= 0) g_stripOf[g_strips[best].row] = -1;
+                k = best;
+                g_strips[k].row = b; g_strips[k].valid = false;
+                g_stripOf[b] = int8_t(k);
+            }
+            Strip &st = g_strips[k];
+            st.used = g_stripFrame;
+            if (!st.valid || st.key != key) {
+                surface_t *real = g_target;
+                g_target = &st.surf;
+                g_top = 0;
+                rdpq_attach(&st.surf, nullptr);
+                rdpq_clear(RGBA32(0, 0, 0, 0));
+                ResetGpuState();
+                rdpq_set_scissor(0, 0, kW, 8);
+                g_top = -b * 8; // (a linha b*8 da tela vai para a linha 0 da faixa)
+                g_bandFrom = b * 8; g_bandTo = b * 8 + 8;
+                Scroll(v, 0);
+                g_bandFrom = 0; g_bandTo = kH;
+                rdpq_detach();
+                g_target = real;
+                g_top = kTop;
+                ResetGpuState();
+                st.key = key;
+                st.valid = true;
+                g_stripRenders++;
+            } else {
+                g_stripHits++;
+            }
+            rdpq_set_mode_copy(true);
+            rdpq_set_scissor(0, kTop, kW, kTop + kH);
+            rdpq_tex_blit(&st.surf, 0, kTop + b * 8, nullptr);
+        }
+        ResetGpuState();
+        if (mark) { // (os bits de opacidade do plano, so onde ha sprite)
+            g_priorityMark = mark;
+            g_bitsOnly = true;
+            Scroll(v, 0);
+            g_bitsOnly = false;
+        }
+        return true;
+    }
+
     static void DrawPlane(NativeBoard &v, int which) {
 #ifdef DDSOM_PLANE_STATS
         PlaneStats(v, which);
@@ -1056,12 +1182,16 @@ struct N64Video {
             }
             return;
         }
-        if (which > 1 || !g_planeCacheOn || g_priorityMark || (g_pc[which].failed)) {
-            // (g_priorityMark: sprites with irregular priorities need this plane's opacity bits, only Scroll writes them)
+        if (which == 0 && g_planeCacheOn && g_pc[0].failed && StripPlane0(v)) return;
+        if (which > 1 || !g_planeCacheOn || (g_pc[which].failed)) {
             g_pcDirect++;
             Scroll(v, which);
             return;
         }
+        // (g_priorityMark: sprites with irregular priorities need this plane's opacity bits. Drawn tile by tile, Scroll
+        // writes them along; from the cache, a pass that only writes them follows the copy of the cached image)
+        const unsigned mark = g_priorityMark;
+        g_priorityMark = 0;
         PlaneCache &pc = g_pc[which];
         const uint16_t *a = v.cpsA;
         const uint8_t *vram = v.videoRam;
@@ -1082,6 +1212,7 @@ struct N64Video {
             pc.regsKey = key;
             pc.valid = false;
             g_pcDirect++;
+            g_priorityMark = mark;
             Scroll(v, which);
             return;
         }
@@ -1121,7 +1252,7 @@ struct N64Video {
                 canAlloc = heap.free > 0 && size_t(heap.free) >= size_t(kW * kH * 2) + 96 * 1024;
 #endif
                 if (canAlloc) pc.surf = surface_alloc(FMT_RGBA16, kW, kH);
-                if (!canAlloc || !pc.surf.buffer) { pc.failed = true; g_pcDirect++; Scroll(v, which); return; }
+                if (!canAlloc || !pc.surf.buffer) { pc.failed = true; g_pcDirect++; g_priorityMark = mark; Scroll(v, which); return; }
                 pc.allocated = true;
             }
             // Draw the plane alone into its surface (transparent background)
@@ -1162,6 +1293,12 @@ struct N64Video {
         rdpq_tex_blit(&pc.surf, 0, kTop, nullptr);
 #endif
         ResetGpuState(); // g_frame so pode avancar quando o RDP ja terminou de ler os tiles
+        if (mark) {
+            g_priorityMark = mark;
+            g_bitsOnly = true;
+            Scroll(v, which);
+            g_bitsOnly = false;
+        }
     }
 
     enum class Ownership : uint8_t { Hidden, Full, Covered, Partial };
@@ -1767,8 +1904,10 @@ void RdpVideoInit(uint32_t gfxPi, size_t gfxSize, const uint8_t *empty) {
     g_gfxSize = gfxSize;
     g_empty = empty;
     g_pool8.Init(64, 512);
-    g_pool16.Init(128, 768); // (512 -> 768: na entrada dos 6 herois os tiles 16x16 de sprite nao cabiam em 512 e eram
-                             //  relidos do cartucho todo quadro, ~4400 leituras em 120 quadros; medido no ares-64)
+    N64Video::StripInit(); // (antes dos depositos: as 6 faixas do plano 0 sempre existem)
+    g_pool16.Init(128, 640); // (512 -> 640: na entrada dos 6 herois os tiles 16x16 de sprite nao cabiam em 512 e eram
+                             //  relidos do cartucho todo quadro, ~4400 leituras em 120 quadros; medido no ares-64. 640 e
+                             //  nao 768 desde as faixas do plano 0, para a RAM livre nao descer de ~70 KB)
     // Only one plane uses 32x32 tiles. At most 13 by 8 tiles intersect the viewport.
     g_pool32.Init(512, 128);
     g_tlut = static_cast<uint16_t *>(memalign(16, 0xC00 * 2)); // (escrito pela CPU: writeback antes do RDP)
@@ -1798,6 +1937,8 @@ void RdpVideoDraw(NativeBoard &video, Stats &stats, void*target) {
     N64Video::Draw(video, stats);
     ListFlush(); // (o resto da lista do quadro, antes do texto do painel e do fim do quadro)
     if ((++g_pcFrames & 511) == 0) {
+        debugf("[PLANESTRIPS] renders=%lu hits=%lu\n", (unsigned long)N64Video::g_stripRenders, (unsigned long)N64Video::g_stripHits);
+        N64Video::g_stripRenders = N64Video::g_stripHits = 0;
         debugf("[PLANECACHE] hits=%u renders=%u direct=%u ring=%lu ring_fallbacks=%lu ring_tiles=%lu ring_free=%d ring_static=%lu\n", g_pcHits,
                g_pcRenders, g_pcDirect, (unsigned long)N64Video::g_ringHits, (unsigned long)N64Video::g_ringFallbacks,
                (unsigned long)N64Video::g_ringTiles, N64Video::g_ringFreeCount, (unsigned long)N64Video::g_ringStatic);
