@@ -192,6 +192,8 @@ def main():
         # Nas rotinas mais quentes (perfil do ares-64), os 6 registradores do 68000 mais usados ficam em registradores do
         # MIPS durante a rotina; mais que 6 iam para a pilha e deixavam a logica mais lenta (medido)
         "--promote-regs", "--promote-only", str(root / "port_n64" / "promote_regs.txt"), "--promote-max", "6",
+        # e o contador de blocos tambem em registrador nessas rotinas (mesmos valores, sem ir a memoria a cada bloco)
+        "--cache-counter",
     ], cwd=root)
 
     print("Asset preparation complete.")

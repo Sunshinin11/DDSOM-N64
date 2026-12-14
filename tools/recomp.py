@@ -472,6 +472,8 @@ UNIT = {}
 PROMOTE = False
 PROMOTE_ONLY = None  # (with PROMOTE: only these routine heads; None: all)
 PROMOTE_MAX, PROMOTE_MIN = 6, 3
+CACHE_COUNTER = False  # (with PROMOTE: the block count in locals too)
+NATIVE_TIME = False
 
 
 def emit_routine(out, head, members, blocks, mem, hooks=(), native_time=False):
@@ -647,16 +649,26 @@ def emit_routine(out, head, members, blocks, mem, hooks=(), native_time=False):
                 written.add((m.group(1), m.group(2)))
         names = ["%s%s" % u for u in used]
         wnames = ["%s%s" % u for u in used if u in written]
+        # The block count in locals too (--cache-counter): c.cycles and c.budget change only outside the routine's own
+        # code (the dispatcher, hooks, calls), and those are exactly the places the registers are synchronized, so the
+        # count is copied back at the same places (and the budget read again after them)
+        counter = CACHE_COUNTER and NATIVE_TIME
+        cspill = " c.cycles = r_cyc;" if counter else ""
+        creload = " r_cyc = c.cycles; r_bud = c.budget;" if counter else ""
         if used:
             text = _re.sub(reg, r"r_\1\2", text)
         text = _re.sub(r"(?m)^(\s*)return;", r"\1goto L_exit;", text)
         pro = ["#undef SPILL_REGS", "#undef RELOAD_REGS", "#undef EXIT_AT",
-               "#define SPILL_REGS() do { %s } while (0)" % " ".join("c.%s[%s] = r_%s;" % (n[0], n[1], n) for n in wnames),
-               "#define RELOAD_REGS() do { %s } while (0)" % " ".join("r_%s = c.%s[%s];" % (n, n[0], n[1]) for n in names),
+               "#define SPILL_REGS() do { %s%s } while (0)" % (" ".join("c.%s[%s] = r_%s;" % (n[0], n[1], n) for n in wnames), cspill),
+               "#define RELOAD_REGS() do { %s%s } while (0)" % (" ".join("r_%s = c.%s[%s];" % (n, n[0], n[1]) for n in names), creload),
                "#define EXIT_AT(address) do { c.pc = (address); goto L_exit; } while (0)"]
+        if counter:
+            pro += ["#undef BLOCK_CHECK", "#define BLOCK_CHECK() (++r_cyc >= r_bud)"]
         lines = text.split("\n")
         # (the header line, then the registers in locals, then the rest; the exit just before the closing brace)
         decl = ["    uint32_t %s;" % " ".join("r_%s = c.%s[%s]," % (n, n[0], n[1]) for n in names).rstrip(",")] if names else []
+        if counter:
+            decl.append("    uint64_t r_cyc = c.cycles, r_bud = c.budget;")
         end = max(i for i, l in enumerate(lines) if l == "}")
         lines[end:end] = ["L_exit:", "    SPILL_REGS();", "    return;"]
         out[first_line:] = pro + [lines[0]] + decl + lines[1:]
@@ -666,6 +678,9 @@ def emit_routine(out, head, members, blocks, mem, hooks=(), native_time=False):
         out.append("#define SPILL_REGS()")
         out.append("#define RELOAD_REGS()")
         out.append("#define EXIT_AT(address) do { SPILL_REGS(); c.pc = (address); return; } while (0)")
+        if counter:
+            out.append("#undef BLOCK_CHECK")
+            out.append("#define BLOCK_CHECK() (BLOCK_TICK(c) >= c.budget)")
 
 def main():
     ap = argparse.ArgumentParser()
@@ -677,6 +692,7 @@ def main():
     ap.add_argument("--promote-regs", action="store_true", help="d0-d7/a0-a7 in locals within a routine (saved where it leaves, calls, or runs a hook)")
     ap.add_argument("--promote-max", type=int, default=6, help="with --promote-regs: at most this many registers a routine")
     ap.add_argument("--promote-min", type=int, default=3, help="with --promote-regs: only registers used at least this often")
+    ap.add_argument("--cache-counter", action="store_true", help="with --promote-regs and --native-time: the block count in locals too")
     ap.add_argument("--promote-only", default=None,
                     help="with --promote-regs: only the routines listed in this file (hex addresses, one a line); "
                          "promoting every routine makes the code too big for the N64's memory")
@@ -704,8 +720,9 @@ def main():
 
     global PROMOTE, PROMOTE_ONLY
     PROMOTE = args.promote_regs
-    global PROMOTE_MAX, PROMOTE_MIN
+    global PROMOTE_MAX, PROMOTE_MIN, CACHE_COUNTER, NATIVE_TIME
     PROMOTE_MAX, PROMOTE_MIN = args.promote_max, args.promote_min
+    CACHE_COUNTER, NATIVE_TIME = args.cache_counter, args.native_time
     PROMOTE_ONLY = None
     if args.promote_only:
         PROMOTE_ONLY = {int(v.split("#")[0], 16) for v in open(args.promote_only) if v.split("#")[0].strip()}

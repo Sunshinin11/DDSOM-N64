@@ -471,10 +471,13 @@ namespace native {
         c.pc = address;                                                                                                \
         return;                                                                                                        \
     } while (0)
+// The block's time check: the count goes up by one and is compared with the budget. A routine that keeps the count in
+// a local (recomp.py --cache-counter) redefines it; the values and the comparison are the same
+#define BLOCK_CHECK() (BLOCK_TICK(c) >= c.budget)
 // The start of a block: time is checked here, and nowhere else
 #define BLOCK(label, address)                                                                                          \
     label:                                                                                                             \
-    if (BLOCK_TICK(c) >= c.budget) {                                                                                        \
+    if (BLOCK_CHECK()) {                                                                                               \
         EXIT_AT(address);                                                                                              \
     }
 // A block the game's sources have a hook at (lift.h)
