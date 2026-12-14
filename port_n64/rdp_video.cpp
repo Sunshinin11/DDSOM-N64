@@ -84,6 +84,18 @@ namespace {
     const uint8_t *g_empty = nullptr; // 1 bit por meio bloco de 64 bytes
     inline uint8_t EmptyByte(unsigned at) { return g_empty[at]; }
     uint32_t g_frame = 1;
+    // Reuso dos tiles dos depositos sem parar a CPU: um tile marcado com um trecho (g_frame) ja lido pelo RDP pode
+    // ser trocado. Quando um deposito ja usou 1/4 dos lugares no quadro, um "checkpoint" vai na fila sem esperar
+    // (rdpq_fence + syncpoint: passa quando o RDP terminou tudo o que veio antes); quando o deposito lota, os tiles
+    // dos trechos de checkpoints ja passados sao reaproveitados, e so se nenhum passou a CPU espera o mais antigo.
+    // Antes: rdpq_detach_wait (o quadro inteiro ate ali) e um novo attach, a cada vez que um deposito lotava.
+    uint32_t g_frameStart = 1, g_doneSeg = 0;
+    unsigned g_fetchSinceCheckpoint = 0;
+#ifdef CPS2RECOMP_N64
+    struct Checkpoint { rspq_syncpoint_t sp; uint32_t seg; };
+    Checkpoint g_checkpoints[8];
+    int g_checkpointCount = 0;
+#endif
     Stats *g_stats = nullptr;
     surface_t *g_target=nullptr;
     int g_top = kTop; // first screen line of the target being drawn (0 while a plane is drawn into its cache)
@@ -231,6 +243,34 @@ namespace {
         return flags == 0xFF && EmptyByte(byte + 1) == 0xFF;
     }
 
+    void ListFlush();
+    void CheckpointTiles() {
+        g_fetchSinceCheckpoint = 0;
+#ifdef CPS2RECOMP_N64
+        if (g_checkpointCount == int(sizeof g_checkpoints / sizeof g_checkpoints[0])) return;
+        ListFlush(); // (os tiles da lista ate aqui entram no trecho que este checkpoint fecha)
+        rdpq_fence();
+        g_checkpoints[g_checkpointCount++] = {rspq_syncpoint_new(), g_frame};
+        rspq_flush();
+        g_frame++;
+#endif
+    }
+    // Os trechos ja lidos pelo RDP; com wait, espera o mais antigo se nenhum passou. Devolve se algum passou.
+    bool ReclaimTiles(bool wait) {
+#ifdef CPS2RECOMP_N64
+        bool any = false;
+        while (g_checkpointCount && (rspq_syncpoint_check(g_checkpoints[0].sp) || (wait && !any))) {
+            if (wait && !any) rspq_syncpoint_wait(g_checkpoints[0].sp);
+            g_doneSeg = g_checkpoints[0].seg;
+            for (int i = 1; i < g_checkpointCount; i++) g_checkpoints[i - 1] = g_checkpoints[i];
+            --g_checkpointCount;
+            any = true;
+        }
+        return any;
+#else
+        return false;
+#endif
+    }
     const uint8_t *Fetch(Pool &pool, uint32_t at) {
         unsigned hash=pool.Hash(at+1);auto&cached=pool.hot[hash&63];
         if(cached.key==at+1){pool.used[cached.slot]=g_frame;return pool.data+size_t(cached.slot)*pool.bytes;}
@@ -245,9 +285,10 @@ namespace {
                 return pool.data + static_cast<size_t>(s) * pool.bytes;
             }
         }
+        if (++g_fetchSinceCheckpoint >= 96) CheckpointTiles(); // (antes de o menor deposito, de 128, lotar)
         for (int probe = 0; probe < pool.count; probe++) {
             const unsigned s = (pool.cursor+probe)&(pool.count-1);
-            if (pool.used[s] != g_frame) {
+            if (pool.used[s] < g_frameStart || pool.used[s] <= g_doneSeg) {
                 pool.cursor=(s+1)&(pool.count-1);
                 uint8_t *dst = pool.data + static_cast<size_t>(s) * pool.bytes;
                 const uint32_t t0 = get_ticks_us();
@@ -265,7 +306,12 @@ namespace {
             }
         }
         g_stats->overflow++; // Capacity pressure: complete pending reads and recycle, never drop a tile.
-        FlushCaches();
+        if (!ReclaimTiles(false)) {
+            const uint32_t start = get_ticks_us();
+            if (!ReclaimTiles(true)) { CheckpointTiles(); ReclaimTiles(true); }
+            g_stats->cacheWaitUs += get_ticks_us() - start;
+            ++g_stats->cacheWaits;
+        }
         return Fetch(pool,at);
     }
 
@@ -355,6 +401,10 @@ namespace {
         ++g_stats->cacheWaits;
         rdpq_attach(g_target, nullptr);
         g_frame++;ResetGpuState();
+#ifdef CPS2RECOMP_N64
+        g_checkpointCount = 0; // (o RDP terminou tudo: todos os trechos ate aqui estao livres)
+#endif
+        g_doneSeg = g_frame - 1;
     }
     // A parte de CPU do Blit que nao gera comandos: as mascaras de prioridade dos cenarios (so com g_priorityMark)
     void PriorityBits(const uint8_t *tex, int stride, int x, int y, int w, int h, int s0, int t0, bool flipX, bool flipY);
@@ -624,8 +674,382 @@ struct N64Video {
     }
 
     // Draws scroll plane `which` (0..2) at its place in the layer order, through the cache when it can.
+    // ===== Planos 0 e 1 em anel (CI8 + TLUT), no modelo do Mega Man X4 N64 (FLLOKO) =====
+    // Cada plano vira uma imagem permanente de 448x256 em CI8 (indice = vaga de paleta * 16 + cor), em pedacos de
+    // 64x32 (2 KB, alocados so onde ha tiles). A coluna/linha de um tile no anel e a coluna/linha do mapa modulo o
+    // tamanho do anel, entao rolar so pede os tiles que entram; um tile so e redesenhado quando muda (codigo,
+    // atributos ou vaga de paleta). A paleta fica na TLUT, refeita a cada quadro das cores do jogo: uma animacao de
+    // paleta nao redesenha nada. Na tela, o plano e copiado com retangulos de 64x32 (modo copia, com transparencia).
+    // Um pedaco alterado ganha um buffer novo no quadro (o RDP pode estar lendo o antigo, do quadro anterior); o
+    // antigo volta para o deposito 3 quadros depois. Sem memoria, sem vaga de paleta, com rolagem por linha ou com
+    // prioridades irregulares de sprites, o plano e desenhado tile a tile como antes (Scroll).
+    static constexpr int kRingW = 448, kRingH = 256, kChunkW = 64, kChunkH = 32;
+    static constexpr int kChunksX = kRingW / kChunkW, kChunksY = kRingH / kChunkH, kChunks = kChunksX * kChunksY;
+    static constexpr uint32_t kChunkBytes = kChunkW * kChunkH;
+    static constexpr uint32_t kEmptyKey = 0xFFFFFFFFu, kUnsetKey = 0xFFFFFFFEu;
+    struct Ring {
+        bool ready;
+        uint32_t *key;                // (por celula do anel: o que esta desenhado nela)
+        int16_t chunk[kChunks];       // (buffer de cada pedaco no deposito; -1: vazio, transparente)
+        uint32_t chunkFrame[kChunks]; // (quadro em que o pedaco ganhou o buffer atual: ja pode ser escrito)
+        int8_t groupSlot[32], slotGroup[16];
+        uint32_t slotUsed[16];
+#ifdef CPS2RECOMP_N64
+        rspq_block_t *block;          // (a copia para a tela gravada: repetida enquanto nada muda)
+#endif
+        uint32_t lastPx, lastPy, lastBase, lastPal, tlutSlot;
+        bool lastOk;
+    };
+#ifdef CPS2RECOMP_N64
+    struct RingBlockRelease { rspq_block_t *block; uint32_t frame; };
+    static inline RingBlockRelease g_ringBlocks[16];
+    static inline int g_ringBlockCount = 0;
+#endif
+    static inline uint32_t g_ringStatic = 0;
+    static inline Ring g_ring[2];
+    static inline uint8_t *g_ringPool = nullptr;
+    static inline int16_t *g_ringFreeList[2] = {nullptr, nullptr}; // (cada plano tem a sua parte do deposito)
+    static inline int g_ringFreeN[2] = {0, 0}, g_ringPoolCount = 0;
+    static inline int g_ringFreeCount = 0; // (para o relatorio: livres nos dois)
+    struct RingRelease { int16_t buffer; uint8_t plane; uint32_t frame; };
+    static inline RingRelease g_ringPending[256];
+    static inline int g_ringPendingCount = 0;
+    static inline uint32_t g_ringFrame = 1;
+    static inline uint16_t *g_ringTlut = nullptr; // (3 x 2 x 256 cores: o RDP le a TLUT do quadro anterior)
+#if defined(DDSOM_RING) && DDSOM_RING
+    static inline bool g_ringOn = true, g_ringFailed = false;
+#else
+    // Desligado: com as vagas do codigo frio, a RAM nao comporta os dois planos no anel e so o plano 1 nao compensa
+    // (medido no percurso 13: fundo 4,2 ms contra 3,7 ms por quadro). Ligar com -DDDSOM_RING=1 quando houver RAM.
+    static inline bool g_ringOn = false, g_ringFailed = false;
+#endif
+    static inline uint32_t g_ringHits = 0, g_ringFallbacks = 0, g_ringTiles = 0;
+
+    static bool RingInit() {
+        if (g_ringPool || g_ringFailed) return g_ringPool != nullptr;
+#ifdef CPS2RECOMP_N64
+        heap_stats_t heap;
+        sys_get_heap_stats(&heap);
+        constexpr size_t kReserve = 160 * 1024; // (o que o resto do port precisa livre: som, mascaras de sprites, folga)
+        const size_t room = heap.free > 0 && size_t(heap.free) > kReserve ? size_t(heap.free) - kReserve : 0;
+        int n = int(room / kChunkBytes);
+        if (n > 2 * kChunks + 48) n = 2 * kChunks + 48;
+        if (n < 48) { g_ringFailed = true; return false; }
+        g_ringPool = static_cast<uint8_t *>(memalign(16, size_t(n) * kChunkBytes));
+        g_ringTlut = static_cast<uint16_t *>(memalign(16, 3 * 2 * 256 * sizeof(uint16_t)));
+        if (!g_ringPool || !g_ringTlut) { g_ringFailed = true; return false; }
+#else
+        int n = 2 * kChunks + 48;
+        g_ringPool = static_cast<uint8_t *>(std::malloc(size_t(n) * kChunkBytes));
+        g_ringTlut = static_cast<uint16_t *>(std::malloc(3 * 2 * 256 * sizeof(uint16_t)));
+#endif
+        // o plano 1 (tiles 16x16, quase sempre cheio) recebe o plano inteiro e as copias de um quadro; o plano 0 o resto
+        const int forPlane1 = std::min(n - 8, kChunks + 8); // (uma coluna nova por quadro de rolagem)
+        const int counts[2] = {n - forPlane1, forPlane1};
+        int next = 0;
+        for (int w = 0; w < 2; w++) {
+            g_ringFreeList[w] = new int16_t[counts[w]];
+            for (int i = 0; i < counts[w]; i++) g_ringFreeList[w][i] = int16_t(next++);
+            g_ringFreeN[w] = counts[w];
+        }
+        g_ringPoolCount = n;
+        debugf("[DDSOM_RING] %d pedacos de 2 KB (%d KB): plano 0 %d, plano 1 %d\n", n, n * 2, counts[0], counts[1]);
+        return true;
+    }
+    static void RingNewFrame() {
+        ++g_ringFrame;
+        int keep = 0;
+        for (int i = 0; i < g_ringPendingCount; i++) {
+            const RingRelease &rel = g_ringPending[i];
+            if (g_ringFrame - rel.frame >= 3) g_ringFreeList[rel.plane][g_ringFreeN[rel.plane]++] = rel.buffer;
+            else g_ringPending[keep++] = rel;
+        }
+        g_ringPendingCount = keep;
+        g_ringFreeCount = g_ringFreeN[0] + g_ringFreeN[1];
+#ifdef CPS2RECOMP_N64
+        keep = 0;
+        for (int i = 0; i < g_ringBlockCount; i++) {
+            if (g_ringFrame - g_ringBlocks[i].frame >= 3) rspq_block_free(g_ringBlocks[i].block);
+            else g_ringBlocks[keep++] = g_ringBlocks[i];
+        }
+        g_ringBlockCount = keep;
+#endif
+    }
+    // O pedaco c pronto para escrever neste quadro (buffer novo se o atual pode estar sendo lido pelo RDP)
+    static uint8_t *RingWritable(Ring &r, int which, int c, bool *ok) {
+        if (r.chunk[c] >= 0 && r.chunkFrame[c] == g_ringFrame) return g_ringPool + size_t(r.chunk[c]) * kChunkBytes;
+        if (!g_ringFreeN[which] || g_ringPendingCount >= int(sizeof g_ringPending / sizeof g_ringPending[0])) {
+            *ok = false;
+            return nullptr;
+        }
+        const int16_t b = g_ringFreeList[which][--g_ringFreeN[which]];
+        uint8_t *dst = g_ringPool + size_t(b) * kChunkBytes;
+        if (r.chunk[c] >= 0) {
+            std::memcpy(dst, g_ringPool + size_t(r.chunk[c]) * kChunkBytes, kChunkBytes);
+            g_ringPending[g_ringPendingCount++] = {r.chunk[c], uint8_t(which), g_ringFrame};
+        } else {
+            std::memset(dst, 0xFF, kChunkBytes); // (cor 15 da vaga 15: transparente)
+        }
+        r.chunk[c] = b;
+        r.chunkFrame[c] = g_ringFrame;
+        return dst;
+    }
+    static void RingReset(Ring &r, int which, int cells) {
+        for (int i = 0; i < cells; i++) r.key[i] = kUnsetKey;
+        for (int c = 0; c < kChunks; c++) {
+            if (r.chunk[c] >= 0 && g_ringPendingCount < int(sizeof g_ringPending / sizeof g_ringPending[0]))
+                g_ringPending[g_ringPendingCount++] = {r.chunk[c], uint8_t(which), g_ringFrame};
+            r.chunk[c] = -1;
+        }
+        for (int g = 0; g < 32; g++) r.groupSlot[g] = -1;
+        for (int k = 0; k < 16; k++) { r.slotGroup[k] = -1; r.slotUsed[k] = 0; }
+    }
+    static bool RingPlane(NativeBoard &v, int which) {
+        if (!g_ringOn || which > 1 || g_priorityMark) return false;
+        struct BackgroundTiming {
+            const uint32_t start = get_ticks_us();
+            ~BackgroundTiming() { g_stats->backgroundUs += get_ticks_us() - start; }
+        } timing;
+        const uint16_t *a = v.cpsA;
+        if (which == 1 && (a[kVideoControl] & 1)) return false; // (rolagem por linha: tile a tile)
+        if (!RingInit()) return false;
+        const int shift = 3 + which, T = 1 << shift;
+        const int cols = kRingW / T, rows = kRingH / T, cells = cols * rows;
+        Ring &r = g_ring[which];
+        if (!r.ready) {
+            r.key = new uint32_t[cells];
+            for (int c = 0; c < kChunks; c++) r.chunk[c] = -1;
+            RingReset(r, which, cells);
+            r.ready = true;
+        }
+        const uint8_t *vram = v.videoRam;
+        const uint32_t base = (static_cast<uint32_t>(a[kScroll1Base + which]) * 256) & ~0x3FFFu & 0x3FFFF;
+        const uint8_t *map = &vram[base];
+        const uint32_t px = uint32_t(kFirstColumn) + a[kScroll1X + which * 2];
+        const uint32_t py = uint32_t(kFirstLine) + a[kScroll1X + which * 2 + 1];
+        const uint32_t u0 = px >> shift, v0 = py >> shift;
+        const int fineX = int(px & uint32_t(T - 1)), fineY = int(py & uint32_t(T - 1));
+        const int ncols = (fineX + kW + T - 1) / T, nrows = (fineY + kH + T - 1) / T;
+        const int group0 = 0x20 * (which + 1);
+        // Nada mudou desde o quadro anterior (rolagem, mapa e cores): a mesma copia gravada, sem olhar celula nenhuma
+        bool mapDirty = false;
+        {
+            const uint8_t bit = static_cast<uint8_t>(1u << which);
+            uint8_t *dirty = &cps2recomp::native::g_videoDirty[base >> 8];
+            for (unsigned b = 0; b < 64; ++b) if (dirty[b] & bit) { dirty[b] &= static_cast<uint8_t>(~bit); mapDirty = true; }
+        }
+        const uint32_t pal = g_planePalVersion[which];
+#ifdef CPS2RECOMP_N64
+        if (r.block && r.lastOk && !mapDirty && px == r.lastPx && py == r.lastPy && base == r.lastBase && pal == r.lastPal) {
+            rspq_block_run(r.block);
+            ResetGpuState();
+            ++g_ringHits;
+            ++g_ringStatic;
+            return true;
+        }
+#endif
+        r.lastOk = false;
+        auto entryAt = [&](uint32_t row, uint32_t column, uint32_t &code, uint32_t &attr) {
+            uint32_t index;
+            if (which == 0) index = (row & 0x1F) + (column << 5) + ((row & 0x20) << 6);
+            else index = (row & 0x0F) + (column << 4) + ((row & 0x30) << 6);
+            code = W16(&map[index * 4]);
+            attr = W16(&map[index * 4 + 2]);
+        };
+        auto isEmpty = [&](uint32_t code, uint32_t column) -> bool {
+            if (which == 0) {
+                const uint32_t at = 0x800000u + code * 64;
+                return at + 64 > g_gfxSize || Empty(at, 64, (column & 1) ? 1 : 0);
+            }
+            const uint32_t at = 0x800000u + code * 128;
+            return at + 128 > g_gfxSize || Empty(at, 128, -1);
+        };
+        // 1. as paletas dos tiles visiveis: cada grupo numa das 16 vagas (fixas enquanto usadas)
+        uint32_t need = 0;
+        for (int j = 0; j < nrows; j++) {
+            const uint32_t row = (v0 + uint32_t(j)) & 63;
+            for (int k = 0; k < ncols; k++) {
+                const uint32_t column = (u0 + uint32_t(k)) & 63;
+                uint32_t code, attr;
+                entryAt(row, column, code, attr);
+                if (!isEmpty(code, column)) need |= 1u << (attr & 0x1F);
+            }
+        }
+        for (uint32_t m = need; m; m &= m - 1) {
+            const int g = __builtin_ctz(m);
+            if (r.groupSlot[g] >= 0) { r.slotUsed[r.groupSlot[g]] = g_ringFrame; continue; }
+            int s = -1;
+            for (int k = 0; k < 16 && s < 0; k++) if (r.slotGroup[k] < 0) s = k;
+            for (int k = 0; k < 16 && s < 0; k++) if (!(need & (1u << r.slotGroup[k]))) s = k;
+            if (s < 0) { ++g_ringFallbacks; return false; } // (mais de 16 paletas na tela)
+            if (r.slotGroup[s] >= 0) { // a vaga muda de grupo: as celulas que a usam ficam por redesenhar
+                r.groupSlot[r.slotGroup[s]] = -1;
+                for (int i = 0; i < cells; i++) if (r.key[i] != kEmptyKey && (r.key[i] >> 24) == uint32_t(s)) r.key[i] = kUnsetKey;
+            }
+            r.slotGroup[s] = int8_t(g);
+            r.groupSlot[g] = int8_t(s);
+            r.slotUsed[s] = g_ringFrame;
+        }
+        // 2. as celulas visiveis que mudaram: o tile e escrito no anel (CI4 do deposito -> CI8 com a vaga)
+        bool ok = true;
+        uint32_t written = 0;
+        for (int j = 0; j < nrows && ok; j++) {
+            const uint32_t vr = v0 + uint32_t(j), row = vr & 63;
+            const int cy = int(vr % uint32_t(rows));
+            for (int k = 0; k < ncols && ok; k++) {
+                const uint32_t ur = u0 + uint32_t(k), column = ur & 63;
+                const int cx = int(ur % uint32_t(cols));
+                uint32_t code, attr;
+                entryAt(row, column, code, attr);
+                const bool empty = isEmpty(code, column);
+                const uint32_t slot = empty ? 0 : uint32_t(r.groupSlot[attr & 0x1F]);
+                const uint32_t want = empty ? kEmptyKey : (slot << 24 | (attr & 0x60) << 16 | (which == 0 ? (column & 1) << 23 : 0) | code);
+                uint32_t &have = r.key[cy * cols + cx];
+                if (have == want) continue;
+                const int ox = cx * T, oy = cy * T;
+                const int c = (oy / kChunkH) * kChunksX + ox / kChunkW;
+                if (empty && r.chunk[c] < 0) { have = want; continue; }
+                uint8_t *dst = RingWritable(r, which, c, &ok);
+                if (!ok) break;
+                dst += (oy % kChunkH) * kChunkW + (ox % kChunkW);
+                if (empty) {
+                    for (int y = 0; y < T; y++) std::memset(dst + y * kChunkW, 0xFF, size_t(T));
+                } else {
+                    // (o tile vem direto do cartucho para um buffer proprio: nao ocupa o deposito dos tiles do quadro)
+                    alignas(16) static uint8_t tile[128];
+                    const uint32_t at = 0x800000u + code * (which == 0 ? 64u : 128u), bytes = which == 0 ? 64u : 128u;
+#ifdef CPS2RECOMP_N64
+                    data_cache_hit_invalidate(tile, bytes);
+                    dma_read(tile, g_gfxPi + at, bytes);
+#else
+                    std::memcpy(tile, Fetch(which == 0 ? g_pool8 : g_pool16, at), bytes);
+#endif
+                    const uint8_t *tex = tile;
+                    const int stride = 8, s0 = which == 0 && (column & 1) ? 8 : 0;
+                    const bool flipX = attr & 0x20, flipY = attr & 0x40;
+                    const uint8_t hi = uint8_t(slot << 4);
+                    for (int y = 0; y < T; y++) {
+                        const uint8_t *src = tex + (flipY ? T - 1 - y : y) * stride;
+                        uint8_t *out = dst + y * kChunkW;
+                        for (int x = 0; x < T; x++) {
+                            const int sxp = s0 + (flipX ? T - 1 - x : x);
+                            const uint8_t b = src[sxp >> 1];
+                            out[x] = uint8_t(hi | ((sxp & 1) ? (b & 15) : (b >> 4)));
+                        }
+                    }
+                }
+                have = want;
+                ++written;
+            }
+        }
+        if (!ok) { // (sem buffers: o que ja foi escrito vale; o plano sai tile a tile neste quadro)
+            ++g_ringFallbacks;
+            return false;
+        }
+        g_ringTiles += written;
+        // 3. TLUT do plano neste quadro (as cores atuais dos grupos de cada vaga)
+        r.tlutSlot = (r.tlutSlot + 1) % 3; // (outra que a do quadro anterior, que o RDP pode estar lendo)
+        uint16_t *tlut = g_ringTlut + (r.tlutSlot * 2 + which) * 256;
+        for (int k = 0; k < 16; k++) {
+            if (r.slotGroup[k] >= 0) std::memcpy(tlut + k * 16, &g_tlut[(group0 + r.slotGroup[k]) * 16], 32);
+            else std::memset(tlut + k * 16, 0, 32);
+        }
+#ifdef CPS2RECOMP_N64
+        data_cache_hit_writeback(tlut, 512);
+        for (int c = 0; c < kChunks; c++)
+            if (r.chunk[c] >= 0 && r.chunkFrame[c] == g_ringFrame)
+                data_cache_hit_writeback(g_ringPool + size_t(r.chunk[c]) * kChunkBytes, kChunkBytes);
+        // 4. na tela: a regiao visivel do anel, pedaco a pedaco (dando a volta), gravado num bloco do rspq
+        if (r.block) { // (o bloco antigo so e liberado quando o RSP ja nao pode estar nele)
+            if (g_ringBlockCount == int(sizeof g_ringBlocks / sizeof g_ringBlocks[0])) {
+                rspq_wait();
+                for (int i = 0; i < g_ringBlockCount; i++) rspq_block_free(g_ringBlocks[i].block);
+                g_ringBlockCount = 0;
+            }
+            g_ringBlocks[g_ringBlockCount++] = {r.block, g_ringFrame};
+            r.block = nullptr;
+        }
+        const bool record = true;
+        rspq_block_begin();
+        rdpq_set_mode_copy(true);
+        rdpq_mode_tlut(TLUT_RGBA16);
+        rdpq_set_scissor(0, kTop, kW, kTop + kH);
+        rdpq_tex_upload_tlut(tlut, 0, 256);
+        const int rx0 = int((u0 % uint32_t(cols)) * uint32_t(T)) + fineX, ry0 = int((v0 % uint32_t(rows)) * uint32_t(T)) + fineY;
+        for (int y = 0; y < kH;) {
+            const int ry = (ry0 + y) % kRingH, h = std::min(kChunkH - ry % kChunkH, kH - y);
+            for (int x = 0; x < kW;) {
+                const int rx = (rx0 + x) % kRingW, w = std::min(kChunkW - rx % kChunkW, kW - x);
+                const int c = (ry / kChunkH) * kChunksX + rx / kChunkW;
+                if (r.chunk[c] >= 0) {
+                    surface_t surf = surface_make_linear(g_ringPool + size_t(r.chunk[c]) * kChunkBytes, FMT_CI8, kChunkW, kChunkH);
+                    rdpq_tex_upload(TILE0, &surf, nullptr);
+                    rdpq_texture_rectangle(TILE0, x, kTop + y, x + w, kTop + y + h, rx % kChunkW, ry % kChunkH);
+                }
+                x += w;
+            }
+            y += h;
+        }
+        if (record) {
+            r.block = rspq_block_end();
+            rspq_block_run(r.block);
+        }
+        ResetGpuState();
+#endif
+        r.lastPx = px; r.lastPy = py; r.lastBase = base; r.lastPal = pal; r.lastOk = true;
+        ++g_ringHits;
+        return true;
+    }
+
+#ifdef DDSOM_PLANE_STATS
+    // (medicao: quantas paletas cada plano usa na tela, e quantas vezes a rolagem por linha e as prioridades aparecem)
+    static inline uint32_t g_psMaxGroups[3], g_psOver16[3], g_psRow, g_psPrio[3], g_psFrames[3], g_psScroll[3];
+    static inline uint32_t g_psLastX[3], g_psLastY[3];
+    static void PlaneStats(NativeBoard &v, int which) {
+        const uint16_t *a = v.cpsA;
+        const uint8_t *vram = v.videoRam;
+        const uint32_t base = (static_cast<uint32_t>(a[kScroll1Base + which]) * 256) & ~0x3FFFu & 0x3FFFF;
+        const int shift = 3 + which, size = 1 << shift;
+        const uint32_t mapMask = (64u << shift) - 1;
+        const uint32_t sx = a[kScroll1X + which * 2], sy = a[kScroll1X + which * 2 + 1];
+        uint32_t used = 0;
+        for (int ly = 0; ly < kH + size; ly += size) {
+            const uint32_t row = (((uint32_t)(ly + kFirstLine) + sy) & mapMask) >> shift;
+            for (int lx = 0; lx < kW + size; lx += size) {
+                const uint32_t column = (((uint32_t)(lx + kFirstColumn) + sx) & mapMask) >> shift;
+                uint32_t index;
+                switch (which) {
+                case 0: index = (row & 0x1F) + (column << 5) + ((row & 0x20) << 6); break;
+                case 1: index = (row & 0x0F) + (column << 4) + ((row & 0x30) << 6); break;
+                default: index = (row & 0x07) + (column << 3) + ((row & 0x38) << 6); break;
+                }
+                const uint32_t code = W16(&vram[base + index * 4]), attr = W16(&vram[base + index * 4 + 2]);
+                if (which == 2) { if (!(code & 0x3FFF)) continue; } else if (!code) continue;
+                used |= 1u << (attr & 0x1F);
+            }
+        }
+        const uint32_t n = __builtin_popcount(used);
+        if (n > g_psMaxGroups[which]) g_psMaxGroups[which] = n;
+        if (n > 16) g_psOver16[which]++;
+        if (which == 1 && (a[kVideoControl] & 1)) g_psRow++;
+        if (g_priorityMark) g_psPrio[which]++;
+        if (sx != g_psLastX[which] || sy != g_psLastY[which]) g_psScroll[which]++;
+        g_psLastX[which] = sx; g_psLastY[which] = sy;
+        g_psFrames[which]++;
+    }
+#endif
     static void DrawPlane(NativeBoard &v, int which) {
+#ifdef DDSOM_PLANE_STATS
+        PlaneStats(v, which);
+#endif
         ListFlush(); // (os sprites ja na lista vao antes; o cache do plano usa comandos do rdpq)
+        if (g_ringOn) {
+            if (!RingPlane(v, which)) {
+                g_pcDirect++;
+                Scroll(v, which);
+            }
+            return;
+        }
         if (which > 1 || !g_planeCacheOn || g_priorityMark || (g_pc[which].failed)) {
             // (g_priorityMark: sprites with irregular priorities need this plane's opacity bits, only Scroll writes them)
             g_pcDirect++;
@@ -753,6 +1177,11 @@ struct N64Video {
     static void Draw(NativeBoard &v, Stats &stats) {
         g_stats = &stats;
         g_frame++;
+        g_frameStart = g_frame; // (os trechos de quadros anteriores ja foram desenhados: main.cpp so chega aqui com buffer livre)
+        g_fetchSinceCheckpoint = 0;
+#ifdef CPS2RECOMP_N64
+        g_checkpointCount = 0;
+#endif
         g_listUsed = g_listStart = 0; // (o quadro anterior ja foi desenhado: main.cpp so chega aqui com um buffer livre)
         const uint32_t t0 = get_ticks_us();
 
@@ -1358,10 +1787,24 @@ void RdpVideoSetHide(bool sprites, bool planes) {
 
 void RdpVideoDraw(NativeBoard &video, Stats &stats, void*target) {
     g_target=static_cast<surface_t*>(target);
+    N64Video::RingNewFrame();
     N64Video::Draw(video, stats);
     ListFlush(); // (o resto da lista do quadro, antes do texto do painel e do fim do quadro)
     if ((++g_pcFrames & 511) == 0) {
-        debugf("[PLANECACHE] hits=%u renders=%u direct=%u\n", g_pcHits, g_pcRenders, g_pcDirect);
+        debugf("[PLANECACHE] hits=%u renders=%u direct=%u ring=%lu ring_fallbacks=%lu ring_tiles=%lu ring_free=%d ring_static=%lu\n", g_pcHits,
+               g_pcRenders, g_pcDirect, (unsigned long)N64Video::g_ringHits, (unsigned long)N64Video::g_ringFallbacks,
+               (unsigned long)N64Video::g_ringTiles, N64Video::g_ringFreeCount, (unsigned long)N64Video::g_ringStatic);
+        N64Video::g_ringStatic = 0;
+        N64Video::g_ringHits = N64Video::g_ringFallbacks = N64Video::g_ringTiles = 0;
+#ifdef DDSOM_PLANE_STATS
+        for (int w = 0; w < 3; w++) {
+            debugf("[PLANESTATS] plane=%d frames=%lu max_groups=%lu over16=%lu scrolled=%lu prio=%lu row=%lu\n", w,
+                   (unsigned long)N64Video::g_psFrames[w], (unsigned long)N64Video::g_psMaxGroups[w], (unsigned long)N64Video::g_psOver16[w],
+                   (unsigned long)N64Video::g_psScroll[w], (unsigned long)N64Video::g_psPrio[w], (unsigned long)(w == 1 ? N64Video::g_psRow : 0));
+            N64Video::g_psFrames[w] = N64Video::g_psMaxGroups[w] = N64Video::g_psOver16[w] = N64Video::g_psScroll[w] = N64Video::g_psPrio[w] = 0;
+        }
+        N64Video::g_psRow = 0;
+#endif
         g_pcHits = g_pcRenders = g_pcDirect = 0;
     }
 }

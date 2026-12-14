@@ -30,8 +30,9 @@ Cached* Wave(uint16_t file){
   if(!busy&&(!best||!c.open||c.used<best->used))best=&c;if(best&&!best->open)break;
  }
  if(!best)return nullptr;
- char path[32];snprintf(path,sizeof path,"rom:/snd/s%04X.wav64",file);
- if(!dfs_rom_addr(path+5))return nullptr;
+ // (16 subpastas pelo ultimo digito: a busca do nome no DragonFS e linear, 641 arquivos numa pasta so custavam
+ // ~320 comparacoes por abertura; a existencia de cada arquivo da tabela ja e conferida no build, prepare_assets.py)
+ char path[40];snprintf(path,sizeof path,"rom:/snd/%X/s%04X.wav64",file&15u,file);
  if(best->open)wav64_close(&best->wave);
  wav64_open(&best->wave,path);best->file=file;best->open=true;best->used=serial;opens++;return best;
 }
