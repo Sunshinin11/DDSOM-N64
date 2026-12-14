@@ -39,7 +39,7 @@ def verify_sound_table(snd_dir: Path) -> tuple[int, int, int]:
     return len(refs), music_count, sfx_count
 
 
-def convert_wav_dir(audioconv64: str, src_dir: Path, dst_dir: Path, compress_level: int):
+def convert_wav_dir(audioconv64: str, src_dir: Path, dst_dir: Path, compress_level):
     wavs = sorted(src_dir.glob("*.wav"))
     if not wavs:
         return
@@ -159,8 +159,9 @@ def main():
         str(snd_dir / "table.bin"),
     ], cwd=root)
 
-    # 6. Convert rendered WAVs to WAV64 (SFX: VADPCM=1, Music: ULC=2)
-    convert_wav_dir(str(audioconv64), wav_tmp / "sfx", snd_dir, 1)
+    # 6. Convert rendered WAVs to WAV64 (SFX: VADPCM sem Huffman, Music: ULC=2). O Huffman do VADPCM e
+    #    descompactado na CPU (huffv_decompress): na entrada dos herois custava ~4% do quadro, medido no ares-64
+    convert_wav_dir(str(audioconv64), wav_tmp / "sfx", snd_dir, "vadpcm,huffman=false")
     convert_wav_dir(str(audioconv64), wav_tmp / "music", snd_dir, 2)
     shutil.rmtree(wav_tmp)
 
