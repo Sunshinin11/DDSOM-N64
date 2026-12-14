@@ -1,4 +1,6 @@
 #include <cstring>
+#include <malloc.h>
+#include <new>
 // Shadow over Mystara para Nintendo 64: o port nativo.
 // O codigo do jogo (o programa do 68000, traduzido para MIPS) roda sobre a placa nativa (board.cpp): memoria e
 // registradores como dados, o vblank uma vez por frame e o frame encerrado quando o agendador do jogo fica ocioso.
@@ -158,7 +160,24 @@ namespace {
     }
 } // namespace
 
+#if DDSOM_BENCH_FRAMES
+static bool g_layoutPending = false;
+namespace cps2recomp { void RdpVideoLayout(); }
+#endif
 int main() {
+    // A pilha comeca no topo da RAM (posto pelo boot) e a parte quente dela fica de ~0 a 1,7 KB abaixo deste quadro do
+    // main; sem nada feito, caia nos mesmos indices do cache de dados que g_pool16, g_romData e os registradores do 68000,
+    // e eles se expulsavam a cada acesso. Reservar aqui o tamanho certo leva essa parte para a faixa dela no layout fixo
+    // (runtime/cart_n64.h; medido no ares-64, tools/dcache_map.py mostra o mapa)
+    {
+        volatile uint8_t top = 0;
+        const uint32_t now = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&top)) & 0x1FF0u;
+        // (a pilha das funcoes chamadas comeca ~0x120 bytes abaixo desta variavel: o resto do quadro do main; medido)
+        const uint32_t want = (cps2recomp::SmallDataIndex() + cps2recomp::kHotStackEnd + 0x120u) & 0x1FF0u;
+        const uint32_t shift = (now - want) & 0x1FF0u;
+        volatile uint8_t *stackShift = static_cast<volatile uint8_t *>(__builtin_alloca(shift + 16));
+        stackShift[0] = top;
+    }
     ddsom::g_options.audio=DDSOM_PROFILE==1?ddsom::AudioMode::NativeDriver:DDSOM_PROFILE==2?ddsom::AudioMode::Silent:ddsom::AudioMode::Recorded;
     ddsom::g_options.accurateVideo=DDSOM_PROFILE!=4;
     ddsom::g_options.videoFastPaths=DDSOM_PROFILE==0||DDSOM_PROFILE>=5;
@@ -197,7 +216,24 @@ int main() {
 
     ddsom::AudioInit();
     RegisterGame();
-    static NativeBoard *board = new NativeBoard();
+    // Cache de dados do VR4300 (8 KB, mapeamento direto: indice = endereco & 0x1FF0). A placa e alocada de modo que os
+    // registradores do 68000 (board->cpu, o dado mais usado do programa) caiam na faixa deles no layout fixo
+    // (runtime/cart_n64.h), em vez de onde a ordem das alocacoes os puser (antes caiam na faixa da pilha e as duas se
+    // expulsavam; medido com o histograma de recargas do ares-64)
+    static NativeBoard *board = new (static_cast<uint8_t *>(cps2recomp::HotPlace(uint32_t(sizeof(NativeBoard)), 0)) +
+        ((cps2recomp::SmallDataIndex() + cps2recomp::kHotCpuIndex - offsetof(NativeBoard, cpu)) & 0x1FF0u)) NativeBoard();
+#if DDSOM_BENCH_FRAMES // (medicao: enderecos do heap e da pilha para o mapa de conflitos do cache de dados)
+    {
+        auto at = [](const char *n, const void *p, size_t sz) { debugf("[LAYOUT] %s %08lx %lu\n", n, (unsigned long)(uintptr_t)p, (unsigned long)sz); };
+        at("board", board, sizeof *board); at("board.cpu", &board->cpu, sizeof board->cpu); at("board.ram", board->ram, sizeof board->ram);
+        at("board.videoRam", board->videoRam, sizeof board->videoRam); at("board.objectRam", board->objectRam, sizeof board->objectRam);
+        at("romData.data", cps2recomp::g_romData.data, 65536); at("romOpcodes.data", cps2recomp::g_romOpcodes.data, 65536);
+        at("romSamples.data", cps2recomp::g_romSamples.data, 65536);
+        at("hotArena", cps2recomp::HotArena(), cps2recomp::kHotArenaBytes);
+        int local; at("stack", &local, 4);
+        g_layoutPending = true;
+    }
+#endif
     board->program = program.p;
     board->opcodes = opcodes.p;
     board->programSize = program.size;
@@ -312,6 +348,9 @@ int main() {
         g_gpuStart = TICKS_READ();
         rdpq_attach(fb, NULL);
         uint64_t sceneAudio=ddsom::AudioTimeTicks();
+#if DDSOM_BENCH_FRAMES
+        if (g_layoutPending) { cps2recomp::RdpVideoLayout(); g_layoutPending = false; }
+#endif
         RdpVideoDraw(*board, st, fb);
 #if DDSOM_HUD
         if (shown[0]) {

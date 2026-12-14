@@ -9,7 +9,7 @@ O cache de instrucoes do VR4300 tem 16 KB e mapeamento direto: duas funcoes cujo
 entao o codigo quente vira dois grupos contiguos de ate 16 KB cada: o do desenho (rdp_video.cpp, rdpq/rspq) e o da
 logica (todo o resto). Dentro de cada grupo nenhuma funcao tira a outra do cache; entre os grupos a troca e uma vez
 por fase. Em cada grupo entram as funcoes com mais tempo proprio por byte (perfil exato, nao amostragem), inclusive as
-grandes (ate 10 KB), que o hot_layout.py antigo deixava de fora."""
+grandes (ate 8 KB), que o hot_layout.py antigo deixava de fora."""
 import json
 import re
 import subprocess
@@ -42,16 +42,14 @@ def main():
             a = byname.get(r["name"])
             if a is not None and not SKIP.search(r["name"]):
                 excl[a] = excl.get(a, 0) + r["excl"] / 2  # (ticks -> ciclos)
-    cand = [a for a in excl if 0 < mangled[a][1] <= 10240 and excl[a] > 0]
+    cand = [a for a in excl if 0 < mangled[a][1] <= 8192 and excl[a] > 0]
     files = subprocess.run([A2L, "-e", elf] + ["%x" % a for a in cand], capture_output=True, text=True).stdout.splitlines()
     group = {a: ("render" if RENDER.search(f) else "logic") for a, f in zip(cand, files)}
     out = {"render": [], "logic": []}
     used = {"render": 0, "logic": 0}
-    # O desenho primeiro pelas funcoes de mais tempo proprio (as grandes do laco de desenho precisam caber juntas: Draw,
-    # BlitList, DrawPlane, Fetch), o resto de cada grupo por tempo por byte
-    order = sorted(cand, key=lambda a: -excl[a] / max(mangled[a][1], 64))
-    big = [a for a in sorted(cand, key=lambda a: -excl[a]) if group[a] == "render"][:4]
-    for a in big + [a for a in order if a not in big]:
+    # (por tempo proprio por byte; pôr as 4 funcoes grandes do desenho primeiro foi medido pior: as pequenas do rdpq
+    # ficavam de fora e colidiam)
+    for a in sorted(cand, key=lambda a: -excl[a] / max(mangled[a][1], 64)):
         g, size = group[a], (mangled[a][1] + 31) & ~31  # (-falign-functions=32)
         if used[g] + size > BUDGET:
             continue

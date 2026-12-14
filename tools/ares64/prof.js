@@ -44,4 +44,4 @@ console.log("FN_COUNT " + fns.length);
 for (const r of rows.filter(r => !/^fn_/.test(r.name)).sort((a, b) => b.calls - a.calls).slice(0, 40))
   console.log("CALLS\t" + r.calls + "\t" + (r.exclTicks / 2 / 93750).toFixed(1) + "ms\t" + (r.size||0) + "B\t" + r.name.slice(0, 90));
 
-if (dump) ares.writeFile(dump, JSON.stringify(rows.map(r => ({name: r.name, addr: r.addr, size: r.size || 0, calls: r.calls, excl: r.exclTicks, incl: r.inclTicks, ifill: r.iFillBytesOwn}))));
+if (dump) ares.writeFile(dump, JSON.stringify(rows.map(r => ({name: r.name, addr: r.addr, size: r.size || 0, calls: r.calls, excl: r.exclTicks, incl: r.inclTicks, ifill: r.iFillBytesOwn, dfill: r.dFillBytesOwn, dwrite: r.dWriteBytesOwn}))));

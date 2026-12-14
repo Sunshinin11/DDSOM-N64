@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <malloc.h>
+#include <new>
 #include <array>
 
 #ifdef CPS2RECOMP_N64
@@ -79,27 +80,65 @@ namespace {
             }
         }
     };
-    Pool g_pool8, g_pool16, g_pool32;
-    uint32_t g_gfxPi = 0;       // endereco PI dos graficos no cartucho
-    size_t g_gfxSize = 0;
-    const uint8_t *g_empty = nullptr; // 1 bit por meio bloco de 64 bytes
+    // (no bloco de posicoes fixas do cache de dados: runtime/cart_n64.h)
+    static_assert(kHotPools + 3 * ((sizeof(Pool) + 15) & ~size_t(15)) <= kHotRender, "os depositos nao cabem no bloco");
+    Pool &g_pool8 = *new (HotArena() + kHotPools) Pool();
+    Pool &g_pool16 = *new (HotArena() + kHotPools + ((sizeof(Pool) + 15) & ~size_t(15))) Pool();
+    Pool &g_pool32 = *new (HotArena() + kHotPools + 2 * ((sizeof(Pool) + 15) & ~size_t(15))) Pool();
+    // As variaveis que o desenho le a cada tile (Scroll, Fetch, BlitList) tambem no bloco de posicoes fixas do cache de
+    // dados, numa faixa propria: soltas, a posicao delas mudava de um build para outro e ja fez o BlitList ter 5 vezes
+    // mais recargas por colidir com outra coisa quente (medido no ares-64)
+    struct RenderHot {
+        uint32_t gfxPi = 0;            // endereco PI dos graficos no cartucho
+        size_t gfxSize = 0;
+        const uint8_t *empty = nullptr; // 1 bit por meio bloco de 64 bytes
+        uint32_t frame = 1, frameStart = 1, doneSeg = 0;
+        unsigned fetchSinceCheckpoint = 0;
+        int checkpointCount = 0;
+        Stats *stats = nullptr;
+        surface_t *target = nullptr;
+        int top = kTop;
+        bool bitsOnly = false, rspTiles = true;
+        int bandFrom = 0, bandTo = kH;
+        unsigned priorityMark = 0;
+        uint16_t *tlut = nullptr;
+        uint32_t tilesOvl = 0;
+        uint32_t *list = nullptr;
+        unsigned listUsed = 0, listStart = 0;
+    };
+    static_assert(kHotRender + sizeof(RenderHot) <= kHotArenaBytes, "as variaveis do desenho nao cabem no bloco");
+    RenderHot &g_rh = *new (HotArena() + kHotRender) RenderHot();
+#define g_gfxPi (g_rh.gfxPi)
+#define g_gfxSize (g_rh.gfxSize)
+#define g_empty (g_rh.empty)
+#define g_frame (g_rh.frame)
+#define g_frameStart (g_rh.frameStart)
+#define g_doneSeg (g_rh.doneSeg)
+#define g_fetchSinceCheckpoint (g_rh.fetchSinceCheckpoint)
+#define g_checkpointCount (g_rh.checkpointCount)
+#define g_stats (g_rh.stats)
+#define g_target (g_rh.target)
+#define g_top (g_rh.top)
+#define g_bitsOnly (g_rh.bitsOnly)
+#define g_rspTiles (g_rh.rspTiles)
+#define g_bandFrom (g_rh.bandFrom)
+#define g_bandTo (g_rh.bandTo)
+#define g_priorityMark (g_rh.priorityMark)
+#define g_tlut (g_rh.tlut)
+#define g_tilesOvl (g_rh.tilesOvl)
+#define g_list (g_rh.list)
+#define g_listUsed (g_rh.listUsed)
+#define g_listStart (g_rh.listStart)
     inline uint8_t EmptyByte(unsigned at) { return g_empty[at]; }
-    uint32_t g_frame = 1;
     // Reuso dos tiles dos depositos sem parar a CPU: um tile marcado com um trecho (g_frame) ja lido pelo RDP pode
     // ser trocado. Quando um deposito ja usou 1/4 dos lugares no quadro, um "checkpoint" vai na fila sem esperar
     // (rdpq_fence + syncpoint: passa quando o RDP terminou tudo o que veio antes); quando o deposito lota, os tiles
     // dos trechos de checkpoints ja passados sao reaproveitados, e so se nenhum passou a CPU espera o mais antigo.
     // Antes: rdpq_detach_wait (o quadro inteiro ate ali) e um novo attach, a cada vez que um deposito lotava.
-    uint32_t g_frameStart = 1, g_doneSeg = 0;
-    unsigned g_fetchSinceCheckpoint = 0;
 #ifdef CPS2RECOMP_N64
     struct Checkpoint { rspq_syncpoint_t sp; uint32_t seg; };
     Checkpoint g_checkpoints[8];
-    int g_checkpointCount = 0;
 #endif
-    Stats *g_stats = nullptr;
-    surface_t *g_target=nullptr;
-    int g_top = kTop; // first screen line of the target being drawn (0 while a plane is drawn into its cache)
     // Cache of the scroll planes 0 and 1 (CPS-2 tile layers): a plane whose inputs did not change since the last frame
     // is drawn once into an RGBA16 surface and then put on the screen with a few copy-mode strips instead of hundreds
     // of tile rectangles. A plane that moves (scroll, palette, map) is drawn directly, as before.
@@ -121,8 +160,6 @@ namespace {
     uint8_t g_spriteCells[(kW/8)*(kH/8)];
     // Plano guardado em cache e sprites de prioridade irregular: a imagem sai do cache, e uma segunda passada so calcula os
     // bits de opacidade do plano (g_priority), e so nos tiles que encostam em celulas de sprite (sem comandos de desenho)
-    bool g_bitsOnly = false;
-    int g_bandFrom = 0, g_bandTo = kH; // (Scroll desenha so as linhas da tela [g_bandFrom, g_bandTo))
     bool SpriteCovered(int x, int y, int w, int h) {
         int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y, x1 = x + w > kW ? kW : x + w, y1 = y + h > kH ? kH : y + h;
         for (int gy = y0 / 8; gy < (y1 + 7) / 8; gy++)
@@ -130,7 +167,6 @@ namespace {
                 if (g_spriteCells[gy * (kW / 8) + gx]) return true;
         return false;
     }
-    unsigned g_priorityMark=0;
     constexpr unsigned kResolvedSlots = 128;
     alignas(16) uint8_t g_resolved[kResolvedSlots][128];
     void FlushCaches();
@@ -238,7 +274,6 @@ namespace {
     }
 
     // Paletas: as 0xC00 cores em RGBA5551, a pen 15 de cada grupo transparente
-    uint16_t *g_tlut = nullptr;
     int g_tlutGroup[16];
     bool g_tlutMap = true, g_tmemCache = true; // (teste: L e R alternam)
     bool g_hideSprites = false, g_hidePlanes = false; // (painel de medicao no console)
@@ -534,11 +569,7 @@ namespace {
     // A CPU so escreve 16 bytes por tile numa lista; o microcodigo escolhe as posicoes de paleta e de textura na TMEM e
     // gera os comandos que BlitCommands gerava (mesmas escolhas, mesmas sincronizacoes). A lista de um quadro so e
     // reaproveitada no quadro seguinte, quando o RDP (e portanto o RSP) ja terminou o anterior (main.cpp).
-    uint32_t g_tilesOvl = 0;
-    bool g_rspTiles = true;
     constexpr unsigned kListCap = 2048;
-    uint32_t *g_list = nullptr;
-    unsigned g_listUsed = 0, g_listStart = 0;
     void ForgetTmem() { // a CPU nao sabe mais o que ha na TMEM nem nas paletas
         for (int s = 0; s < 16; s++) { g_tlutGroup[s] = -1; g_tlutUsed[s] = 0; }
         for (int k = 0; k <= kTmemSlots; k++) { g_tmemTex[k] = nullptr; g_tmemUsed[k] = 0; }
@@ -1915,6 +1946,20 @@ void RdpVideoInit(uint32_t gfxPi, size_t gfxSize, const uint8_t *empty) {
     g_list = static_cast<uint32_t *>(memalign(16, kListCap * 16));
     g_tilesOvl = rspq_overlay_register(&rsp_tiles);
 #endif
+}
+
+// (medicao: onde ficaram as estruturas do desenho alocadas no heap, para o mapa de conflitos do cache de dados)
+void RdpVideoLayout() {
+    auto pool = [](const char *n, const Pool &p) {
+        debugf("[LAYOUT] %s.data %08lx %lu\n", n, (unsigned long)(uintptr_t)p.data, (unsigned long)(p.bytes * p.count));
+        debugf("[LAYOUT] %s.tag %08lx %lu\n", n, (unsigned long)(uintptr_t)p.tag, (unsigned long)(p.count * 4));
+        debugf("[LAYOUT] %s.used %08lx %lu\n", n, (unsigned long)(uintptr_t)p.used, (unsigned long)(p.count * 4));
+        debugf("[LAYOUT] %s.lookup %08lx %lu\n", n, (unsigned long)(uintptr_t)p.lookup, (unsigned long)((p.mask + 1) * 4));
+        if (p.opacity) debugf("[LAYOUT] %s.opacity %08lx %lu\n", n, (unsigned long)(uintptr_t)p.opacity, (unsigned long)(p.count * 32));
+    };
+    pool("pool8", g_pool8); pool("pool16", g_pool16); pool("pool32", g_pool32);
+    debugf("[LAYOUT] g_list %08lx %lu\n", (unsigned long)(uintptr_t)g_list, (unsigned long)(kListCap * 16));
+    debugf("[LAYOUT] g_tlut %08lx %lu\n", (unsigned long)(uintptr_t)g_tlut, (unsigned long)(0xC00 * 2));
 }
 
 void RdpVideoSetRspTiles(bool on) {

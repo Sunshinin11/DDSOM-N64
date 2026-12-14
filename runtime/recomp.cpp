@@ -198,6 +198,12 @@ void AddHook(uint32_t address, const char *name, HookFn fn) {
         return;
     }
     Hooks().push_back({address, name, fn});
+#ifdef CPS2RECOMP_N64
+    // (so os enderecos, juntos no bloco de posicoes fixas do cache de dados: a busca do RunHook toca uma linha, nao uma
+    // por gancho de ~100 bytes; o vetor dos ganchos fica onde o heap o puser e colidia com os registradores do 68000)
+    assertf(Hooks().size() <= kHotHookMax, "mais de %u ganchos", unsigned(kHotHookMax));
+    reinterpret_cast<uint32_t *>(HotArena() + kHotHooks)[Hooks().size() - 1] = address;
+#endif
     if (Hooks().size() > 0xFFFF) {
         fprintf(stderr, "more than %d hooks\n", 0xFFFF);
         abort();
@@ -213,9 +219,9 @@ void AddHook(uint32_t address, const char *name, HookFn fn) {
 static unsigned HookIndex(uint32_t address) {
 #ifdef CPS2RECOMP_N64
     // Only a few hooks are registered on N64, and their ROM addresses can be far apart.
-    const auto &hooks = Hooks();
-    for (unsigned i = hooks.size(); i > 0; --i) {
-        if (hooks[i - 1].address == address) return i;
+    const uint32_t *addrs = reinterpret_cast<const uint32_t *>(HotArena() + kHotHooks);
+    for (unsigned i = Hooks().size(); i > 0; --i) {
+        if (addrs[i - 1] == address) return i;
     }
     return 0;
 #else

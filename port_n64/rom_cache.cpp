@@ -5,12 +5,31 @@
 #include "perf_n64.h"
 
 #include <malloc.h>
+#include <new>
 #include <cstdlib>
 #include <cstring>
 
 namespace cps2recomp {
 
-RomCache g_romData, g_romOpcodes, g_romSamples;
+extern "C" char _gp[];
+uint32_t SmallDataIndex() {
+    return (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(_gp)) - 0x8000u) & 0x1FFFu;
+}
+void *HotPlace(uint32_t bytes, uint32_t index) {
+    uint8_t *block = static_cast<uint8_t *>(memalign(8192, bytes + 8192));
+    return block + (index & 0x1FF0u);
+}
+uint8_t *HotArena() {
+    static uint8_t *arena = static_cast<uint8_t *>(HotPlace(kHotArenaBytes, SmallDataIndex() + kHotArenaIndex));
+    return arena;
+}
+static_assert(sizeof(RomCache) <= kHotRomOpcodes - kHotRomData && kHotRomOpcodes + sizeof(RomCache) <= kHotPools,
+              "as tabelas dos caches de ROM nao cabem no bloco");
+static_assert(kHotArenaIndex + kHotArenaBytes <= kHotStackEnd - 0x6C0, "o bloco quente invade a faixa da pilha");
+static_assert(kHotHooks + kHotHookMax * 4 <= kHotArenaBytes, "os enderecos dos ganchos nao cabem no bloco");
+RomCache &g_romData = *new (HotArena() + kHotRomData) RomCache();
+RomCache &g_romOpcodes = *new (HotArena() + kHotRomOpcodes) RomCache();
+RomCache g_romSamples;
 PerfCounters g_perf;
 namespace {uint64_t invalidateTicks=0,dmaTicks=0;}
 void RomCacheReport(){debugf("[DDSOM_DMA_COST] invalidate_us=%llu transfer_us=%llu fills=%lu\n",(unsigned long long)TICKS_TO_US(invalidateTicks),(unsigned long long)TICKS_TO_US(dmaTicks),(unsigned long)(g_romData.misses+g_romOpcodes.misses));}
