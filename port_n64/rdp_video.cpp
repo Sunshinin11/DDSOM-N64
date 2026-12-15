@@ -124,6 +124,8 @@ namespace {
 #define g_bandFrom (g_rh.bandFrom)
 #define g_bandTo (g_rh.bandTo)
 #define g_priorityMark (g_rh.priorityMark)
+    // Faixa de linhas da tela (0..kH) em que o desenho na tela esta sendo feito: a tela inteira, ou uma das faixas do
+    // caminho com Z-buffer (cada faixa tem o seu Z-buffer de 56 linhas). Os cortes (scissor) na tela usam esta faixa.
     // Espelhado: o primeiro pixel le o texel w - 1 (o retangulo do RDP le S, S - 1, ...). Antes comecava em w, fora do
     // tile: o RDP prendia no ultimo texel, a primeira coluna (ou linha) saia repetida e a ultima sumia, e a posse pixel a
     // pixel da CPU, que conta o espelho certo, ficava 1 pixel fora do que o RDP desenhava. -DDDSOM_OLD_FLIP: como antes.
@@ -132,6 +134,10 @@ namespace {
 #else
     constexpr int kFlipTexel = 1;
 #endif
+    int g_clipFrom = 0, g_clipTo = 0;
+    inline bool ClipFull() { return g_clipFrom == 0 && g_clipTo == 0; }
+    inline int ClipY0() { return ClipFull() ? 0 : g_clipFrom; }
+    inline int ClipY1() { return ClipFull() ? kH : g_clipTo; }
 #define g_tlut (g_rh.tlut)
 #define g_tilesOvl (g_rh.tilesOvl)
 #define g_list (g_rh.list)
@@ -154,6 +160,8 @@ namespace {
         surface_t surf = {};
 #ifdef CPS2RECOMP_N64
         rspq_block_t *blitBlock = nullptr; // (a copia da superficie para a tela, gravada uma vez)
+        rspq_block_t *bandBlock[4] = {}; // (a mesma copia por faixa de 56 linhas, para o caminho com Z-buffer)
+        uint32_t directFrame = UINT32_MAX; // (quadro em que o plano saiu tile a tile: as outras faixas do quadro tambem)
 #endif
         bool allocated = false, failed = false, valid = false;
         uint32_t regsKey = 0, mapHash = 0;
@@ -162,9 +170,15 @@ namespace {
     uint32_t g_planePalVersion[2] = {};
     bool g_planeCacheOn = true;
     uint32_t g_pcHits = 0, g_pcRenders = 0, g_pcDirect = 0, g_pcFrames = 0;
-    uint32_t g_priority[3][kH][kW/32];
-    uint32_t g_claimed[kH][kW/32];
-    uint32_t g_rowGen[kH], g_rowGenNow = 0; // linha y de g_claimed/g_priority ja zerada neste quadro quando g_rowGen[y]==g_rowGenNow
+    // Mascaras por pixel do desenho, intercaladas: para cada grupo de 32 pixels de uma linha, a posse (c) e os 3 bits de
+    // prioridade (p0, p1, p2) ficam juntos numa linha de 16 bytes do cache de dados. Antes eram 4 matrizes separadas e
+    // cada linha de 16 pixels de um sprite custava 4 recargas do cache (8 KB) em vez de 1 (cena do fogo: ~80 KB lidos por quadro).
+    struct MaskCell { uint32_t c, p[3]; };
+    alignas(16) MaskCell g_mask[kH][kW/32];
+    constexpr unsigned kMaskStride = sizeof(MaskCell) / sizeof(uint32_t); // (palavras entre dois grupos de 32 pixels)
+    inline uint32_t *ClaimRow(int y) { return &g_mask[y][0].c; }
+    inline uint32_t *PriorityRow(unsigned k, int y) { return &g_mask[y][0].p[k]; }
+    uint32_t g_rowGen[kH], g_rowGenNow = 0; // linha y de g_mask ja zerada neste quadro quando g_rowGen[y]==g_rowGenNow
     uint8_t g_spriteCells[(kW/8)*(kH/8)];
     // Plano guardado em cache e sprites de prioridade irregular: a imagem sai do cache, e uma segunda passada so calcula os
     // bits de opacidade do plano (g_priority), e so nos tiles que encostam em celulas de sprite (sem comandos de desenho)
@@ -208,14 +222,15 @@ namespace {
         }
         return rows;
     }
+    // (row: ClaimRow/PriorityRow, passo kMaskStride entre os grupos de 32 pixels)
     unsigned RowBits(const uint32_t*row,unsigned x){
-        unsigned shift=x&31,bits=row[x/32]>>shift;
-        if(shift&&x/32+1<kW/32)bits|=row[x/32+1]<<(32-shift);
+        unsigned shift=x&31,bits=row[x/32*kMaskStride]>>shift;
+        if(shift&&x/32+1<kW/32)bits|=row[(x/32+1)*kMaskStride]<<(32-shift);
         return bits;
     }
     void Claim(uint32_t*row,unsigned x,unsigned bits){
-        unsigned shift=x&31;row[x/32]|=bits<<shift;
-        if(shift&&x/32+1<kW/32)row[x/32+1]|=bits>>(32-shift);
+        unsigned shift=x&31;row[x/32*kMaskStride]|=bits<<shift;
+        if(shift&&x/32+1<kW/32)row[(x/32+1)*kMaskStride]|=bits>>(32-shift);
     }
     template <bool crossesWord>
     inline unsigned ClaimAndGetHidden(uint32_t *row, unsigned shift, unsigned opacity) {
@@ -443,7 +458,8 @@ namespace {
 
     void ResetGpuState(){
         rdpq_set_mode_standard();rdpq_mode_tlut(TLUT_RGBA16);rdpq_mode_alphacompare(1);rdpq_mode_filter(FILTER_POINT);
-        rdpq_set_scissor(0,g_top,kW,g_top+kH);
+        if (g_top == kTop && !ClipFull()) rdpq_set_scissor(0, g_top + g_clipFrom, kW, g_top + g_clipTo);
+        else rdpq_set_scissor(0,g_top,kW,g_top+kH);
         for(int s=0;s<16;s++){g_tlutGroup[s]=-1;g_tlutUsed[s]=0;}
         for(int k=0;k<=kTmemSlots;k++){g_tmemTex[k]=nullptr;g_tmemUsed[k]=0;}
         for(int k=0;k<256;k++)g_tmemHead[k]=0;
@@ -493,9 +509,9 @@ namespace {
                 unsigned bits=Opaque8(tex+sy*stride+sx/2,flipX);
                 if(px<0){bits>>=-px;px=0;}
                 bits&=(1u<<(right-px))-1;
-                auto*row=g_priority[layer][py];unsigned shift=px&31;
-                row[px/32]|=bits<<shift;
-                if(shift>24&&px/32+1<kW/32)row[px/32+1]|=bits>>(32-shift);
+                auto*row=PriorityRow(layer,py);unsigned shift=px&31;
+                row[px/32*kMaskStride]|=bits<<shift;
+                if(shift>24&&px/32+1<kW/32)row[(px/32+1)*kMaskStride]|=bits>>(32-shift);
             }
         }
     }
@@ -629,6 +645,26 @@ namespace {
         e[2] = uint32_t(S & 0xFFFF) << 16 | uint32_t(T & 0xFFFF);
         e[3] = PhysicalAddr(tex);
         g_listUsed++;
+#endif
+    }
+    // Reenvia ao RSP um trecho da lista ja escrito (e com writeback): a mesma lista serve as duas passadas do Z-buffer
+    void ListSend(unsigned first, unsigned n) {
+#ifdef CPS2RECOMP_N64
+        if (!n) return;
+        rspq_write(g_tilesOvl, 0, n, PhysicalAddr(g_list + first * 4), PhysicalAddr(g_tlut));
+        __rdpq_autosync_use(AUTOSYNC_PIPE | AUTOSYNC_TILES | AUTOSYNC_TMEMS);
+#endif
+        ForgetTmem();
+    }
+    // Profundidade fixa (SET_PRIM_DEPTH) dos proximos retangulos, na ordem da lista (entrada de tamanho 3 no microcodigo)
+    void ListDepth(uint16_t z) {
+#ifdef CPS2RECOMP_N64
+        if (!g_rspTiles || !g_list || g_listUsed >= kListCap) { ListFlush(); rdpq_set_prim_depth_raw(z, 0); return; }
+        uint32_t *e = g_list + g_listUsed * 4;
+        e[0] = 0; e[1] = 3u << 30; e[2] = uint32_t(z) << 16; e[3] = 0;
+        g_listUsed++;
+#else
+        (void)z;
 #endif
     }
 } // namespace
@@ -1122,7 +1158,7 @@ struct N64Video {
         g_priorityMark = mark;
         g_bandFrom = b * 8; g_bandTo = b * 8 + 8;
         Scroll(v, 0);
-        g_bandFrom = 0; g_bandTo = kH;
+        g_bandFrom = ClipY0(); g_bandTo = ClipY1();
         g_priorityMark = 0;
     }
     static bool StripPlane0(NativeBoard &v) {
@@ -1136,8 +1172,9 @@ struct N64Video {
         const uint32_t firstX = (static_cast<uint32_t>(kFirstColumn) + scrollX) & 511;
         const unsigned mark = g_priorityMark;
         g_priorityMark = 0;
-        ++g_stripFrame;
+        if (g_clipFrom == 0) ++g_stripFrame; // (uma vez por quadro, mesmo desenhando em faixas: as faixas do quadro nao se expulsam)
         for (int b = 0; b < kStrips; b++) {
+            if (b * 8 + 8 <= ClipY0() || b * 8 >= ClipY1()) continue; // (fora da faixa de tela em desenho)
             const uint32_t row = (((static_cast<uint32_t>(b * 8 + kFirstLine) + scrollY) & 511) >> 3);
             uint32_t key = 2166136261u;
             auto mix = [&](uint32_t w) { key = (key ^ w) * 16777619u; };
@@ -1184,7 +1221,7 @@ struct N64Video {
                 g_top = -b * 8; // (a linha b*8 da tela vai para a linha 0 da faixa)
                 g_bandFrom = b * 8; g_bandTo = b * 8 + 8;
                 Scroll(v, 0);
-                g_bandFrom = 0; g_bandTo = kH;
+                g_bandFrom = ClipY0(); g_bandTo = ClipY1();
                 rdpq_detach();
                 g_target = real;
                 g_top = kTop;
@@ -1196,7 +1233,7 @@ struct N64Video {
                 g_stripHits++;
             }
             rdpq_set_mode_copy(true);
-            rdpq_set_scissor(0, kTop, kW, kTop + kH);
+            rdpq_set_scissor(0, kTop + ClipY0(), kW, kTop + ClipY1());
             rdpq_tex_blit(&st.surf, 0, kTop + b * 8, nullptr);
         }
         ResetGpuState();
@@ -1247,7 +1284,14 @@ struct N64Video {
                 mix(W16(&vram[other + (((ly + kFirstLine + a[kRowScrollOffset]) & 0x3FF) * 2)]));
             }
         }
+        if (!ClipFull() && pc.directFrame == g_frameStart) { // (decidido na primeira faixa deste quadro)
+            g_pcDirect++;
+            g_priorityMark = mark;
+            Scroll(v, which);
+            return;
+        }
         if (key != pc.regsKey) { // moving (or the first frame): drawn directly
+            pc.directFrame = g_frameStart;
             pc.regsKey = key;
             pc.valid = false;
             g_pcDirect++;
@@ -1298,11 +1342,14 @@ struct N64Video {
             surface_t *real = g_target;
             g_target = &pc.surf;
             g_top = 0;
+            const int bandFrom = g_bandFrom, bandTo = g_bandTo;
+            g_bandFrom = 0; g_bandTo = kH; // (a superficie guarda o plano inteiro, mesmo desenhando a tela em faixas)
             rdpq_attach(&pc.surf, nullptr);
             rdpq_clear(RGBA32(0, 0, 0, 0));
             ResetGpuState(); // g_frame so pode avancar quando o RDP ja terminou de ler os tiles
             Scroll(v, which);
             rdpq_detach();
+            g_bandFrom = bandFrom; g_bandTo = bandTo;
             g_target = real;
             g_top = kTop;
             pc.valid = true;
@@ -1318,6 +1365,20 @@ struct N64Video {
 #ifdef CPS2RECOMP_N64
         // A copia do plano guardado e sempre a mesma (mesma superficie, mesmo lugar): gravada uma vez num bloco do rspq
         // e so reexecutada (montar os ~45 pedacos com rdpq_tex_blit custava ~0,85 ms de CPU por plano, todo quadro)
+        if (!ClipFull()) { // (numa faixa: so as linhas dela, num bloco gravado por faixa)
+            const int band = g_clipFrom / 56;
+            assertf(band >= 0 && band < 4 && g_clipTo - g_clipFrom == 56, "faixa inesperada");
+            if (!pc.bandBlock[band]) {
+                rspq_block_begin();
+                rdpq_set_mode_copy(true);
+                rdpq_set_scissor(0, kTop + g_clipFrom, kW, kTop + g_clipTo);
+                rdpq_blitparms_t bp = {};
+                bp.t0 = g_clipFrom; bp.height = g_clipTo - g_clipFrom;
+                rdpq_tex_blit(&pc.surf, 0, kTop + g_clipFrom, &bp);
+                pc.bandBlock[band] = rspq_block_end();
+            }
+            rspq_block_run(pc.bandBlock[band]);
+        } else {
         if (!pc.blitBlock) {
             rspq_block_begin();
             rdpq_set_mode_copy(true);
@@ -1326,6 +1387,7 @@ struct N64Video {
             pc.blitBlock = rspq_block_end();
         }
         rspq_block_run(pc.blitBlock);
+        }
 #else
         rdpq_set_mode_copy(true);
         rdpq_set_scissor(0, kTop, kW, kTop + kH);
@@ -1349,6 +1411,7 @@ struct N64Video {
         bool flipX, flipY;
         uint8_t depth;
         Ownership ownership = Ownership::Hidden;
+        uint16_t obj = 0; // (o objeto do CPS-2 de onde o tile veio: a ordem de posse, no caminho com Z-buffer)
     };
     static_assert(sizeof(Obj)==16,"Object queue must not waste padding per tile");
     // Exact RDP insertion positions: these masks are ORs of all layers above that position.
@@ -1514,6 +1577,7 @@ struct N64Video {
                         if (at + 128 > g_gfxSize || Empty(at, 128, -1) || queued >= kQueueCap) continue;
                         queue[queued++] = {static_cast<int16_t>(sx), static_cast<int16_t>(sy), at,static_cast<uint8_t>(mask),
                                                          static_cast<uint8_t>(attr & 0x1F), flipX, flipY,static_cast<uint8_t>(depth)};
+                        queue[queued - 1].obj = static_cast<uint16_t>(i >> 2);
                     }
                 }
             }
@@ -1596,8 +1660,8 @@ struct N64Video {
                 fast = false;
             }
         }
-        if (!fast && minSpriteY < maxSpriteY) { // (o caminho exato abaixo le g_claimed de todos os tiles)
-            memset(g_claimed[minSpriteY], 0, size_t(maxSpriteY - minSpriteY) * sizeof(g_claimed[0]));
+        if (!fast && minSpriteY < maxSpriteY) { // (o caminho exato abaixo le a posse em g_mask de todos os tiles)
+            for (int y = minSpriteY; y < maxSpriteY; ++y) for (auto &m : g_mask[y]) m.c = 0;
         }
         stats.ownershipBytes = ownedTiles * 16 * sizeof(*owned);
         stats.ownershipFallback = ddsom::g_options.videoFastPaths && !fast;
@@ -1616,7 +1680,7 @@ struct N64Video {
             // during the back-to-front claim pass: if every occluded pixel of an ordinary sprite (d < 4)
             // was claimed by a frontmost ordinary sprite at depth >= d, that frontmost sprite will
             // unconditionally overwrite it on the RDP, avoiding software ResolvedRow + TMEM misses.
-            // (as linhas de g_claimed e g_priority sao zeradas sob demanda no laco abaixo: g_rowGen)
+            // (as linhas de g_mask sao zeradas sob demanda no laco abaixo: g_rowGen)
             ++g_rowGenNow;
             // Quais tiles encostam em outro (caixas 16x16 com |dx|<16 e |dy|<16): so esses disputam pixels. Um tile
             // sozinho tem todos os seus pixels opacos visiveis e as marcas que ele deixaria nas mascaras nunca seriam
@@ -1625,40 +1689,72 @@ struct N64Video {
             static const uint8_t *texOf[kQueueCap]; // (o tile de cada objeto, achado na posse e reusado no desenho)
             const uint32_t tPrep = get_ticks_us();
             stats.ownPrepUs += tPrep - tQueued;
-            {
+#ifndef DDSOM_CPU_OWNERSHIP
+            // Sem prioridade irregular, a posse inteira vai para o Z-buffer do RDP (abaixo): todo tile entra nas duas
+            // passadas e a busca de vizinhos e os grupos, que so separavam quem precisava de posse, nao sao necessarios.
+            bool zAll = !g_ringOn && g_rspTiles && g_list != nullptr && queued > 0;
+            for (unsigned n = 0; n < queued && zAll; ++n) if (queue[n].depth == 4) zAll = false;
+#else
+            constexpr bool zAll = false;
+#endif
+            if (zAll) {
+                for (unsigned n = 0; n < queued; ++n) touches[n] = 1;
+            } else {
                 constexpr int kCellsX = (kW + 32) / 16, kCellsY = (kH + 32) / 16;
-                static int16_t head[kCellsX * kCellsY];
-                static int16_t next[kQueueCap];
-                for (int c = 0; c < kCellsX * kCellsY; ++c) head[c] = -1;
+                // Tiles por celula de 16x16 em arrays compactos (x, y, profundidade, indice) ordenados por celula: a busca de
+                // vizinhos le ~4 KB contiguos em vez de saltar pela fila de objetos (16 KB, o dobro do cache de dados)
+                struct Pt { int16_t x, y; uint16_t n; uint8_t d, pad; };
+                static uint16_t cellStart[kCellsX * kCellsY + 1];
+                // (no espaco das linhas de posse, que so sao escritas depois desta busca: queued * 32 bytes, Pt tem 8)
+                static_assert(sizeof(Pt) * 4 <= 16 * sizeof(*owned), "Pt cabe nas linhas de posse");
+                Pt *const pts = reinterpret_cast<Pt *>(owned);
+                for (int c = 0; c <= kCellsX * kCellsY; ++c) cellStart[c] = 0;
                 for (unsigned n = 0; n < queued; ++n) {
                     touches[n] = 0;
                     const int cx = (queue[n].x + 16) >> 4, cy = (queue[n].y + 16) >> 4;
                     if (cx < 0 || cy < 0 || cx >= kCellsX || cy >= kCellsY) { touches[n] = 1; continue; } // (fora da grade: caminho exato)
-                    const int cell = cy * kCellsX + cx;
-                    next[n] = head[cell]; head[cell] = int16_t(n);
+                    ++cellStart[cy * kCellsX + cx + 1];
+                }
+                for (int c = 0; c < kCellsX * kCellsY; ++c) cellStart[c + 1] += cellStart[c];
+                {
+                    static uint16_t fill[kCellsX * kCellsY];
+                    for (int c = 0; c < kCellsX * kCellsY; ++c) fill[c] = cellStart[c];
+                    for (unsigned n = 0; n < queued; ++n) {
+                        const int cx = (queue[n].x + 16) >> 4, cy = (queue[n].y + 16) >> 4;
+                        if (cx < 0 || cy < 0 || cx >= kCellsX || cy >= kCellsY) continue;
+                        pts[fill[cy * kCellsX + cx]++] = {queue[n].x, queue[n].y, uint16_t(n), queue[n].depth, 0};
+                    }
                 }
                 // Grupos de tiles que se sobrepoem (uniao por pares). Num grupo em que todos estao na mesma profundidade
                 // comum (d < 4), desenhar na ordem do CPS-2 ja da o pixel certo (o mesmo argumento do caminho uniforme
                 // acima): a posse pixel a pixel so e necessaria nos grupos com profundidades misturadas ou objetos 255.
+                // (Um teste por tile, so com os vizinhos diretos, foi medido e mudou pixels na cena do fogo: o grupo fica.)
                 static int16_t parent[kQueueCap];
                 static uint8_t groupDepth[kQueueCap];
                 auto find = [&](int i) { while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
                 for (unsigned n = 0; n < queued; ++n) parent[n] = int16_t(n);
-                for (unsigned n = 0; n < queued; ++n) {
-                    const Obj &o = queue[n];
-                    const int cx = (o.x + 16) >> 4, cy = (o.y + 16) >> 4;
-                    if (cx < 0 || cy < 0 || cx >= kCellsX || cy >= kCellsY) continue;
-                    for (int gy = cy - 1; gy <= cy + 1; ++gy) {
-                        if (gy < 0 || gy >= kCellsY) continue;
-                        for (int gx = cx - 1; gx <= cx + 1; ++gx) {
-                            if (gx < 0 || gx >= kCellsX) continue;
-                            for (int m = head[gy * kCellsX + gx]; m >= 0; m = next[m]) {
-                                if (unsigned(m) <= n) continue; // (cada par uma vez)
-                                const int dx = queue[m].x - o.x, dy = queue[m].y - o.y;
-                                if (dx > -16 && dx < 16 && dy > -16 && dy < 16) {
-                                    touches[n] = touches[m] = 1;
-                                    const int a = find(int(n)), b = find(m);
-                                    if (a != b) parent[a] = int16_t(b);
+                for (int cy = 0; cy < kCellsY; ++cy) {
+                    for (int cx = 0; cx < kCellsX; ++cx) {
+                        const int c = cy * kCellsX + cx;
+                        for (unsigned i = cellStart[c]; i < cellStart[c + 1]; ++i) {
+                            const Pt o = pts[i];
+                            int ro = -1; // (raiz do grupo de o: so muda quando outro grupo e pendurado nela)
+                            for (int gy = cy - 1; gy <= cy + 1; ++gy) {
+                                if (gy < 0 || gy >= kCellsY) continue;
+                                for (int gx = cx - 1; gx <= cx + 1; ++gx) {
+                                    if (gx < 0 || gx >= kCellsX) continue;
+                                    const int c2 = gy * kCellsX + gx;
+                                    for (unsigned j = cellStart[c2]; j < cellStart[c2 + 1]; ++j) {
+                                        const Pt &m = pts[j];
+                                        if (m.n <= o.n) continue; // (cada par uma vez)
+                                        const int dx = m.x - o.x, dy = m.y - o.y;
+                                        if (dx > -16 && dx < 16 && dy > -16 && dy < 16) {
+                                            touches[o.n] = touches[m.n] = 1;
+                                            if (ro < 0) ro = find(int(o.n));
+                                            const int b = find(int(m.n));
+                                            if (b != ro) parent[b] = int16_t(ro);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1681,6 +1777,122 @@ struct N64Video {
                 }
             }
             stats.ownTouchUs += get_ticks_us() - tPrep;
+#ifndef DDSOM_CPU_OWNERSHIP // (-DDDSOM_CPU_OWNERSHIP: a posse so na CPU, como antes)
+            // Posse pelo Z-buffer do RDP, em 4 faixas de 56 linhas (o Z-buffer de uma faixa ocupa o lugar de g_mask, que este
+            // caminho nao usa). A posse do CPS-2: em cada pixel, o objeto de indice maior que tem pixel opaco ali e o dono,
+            // mesmo escondido atras de um cenario. Passada 1: os tiles escrevem so o Z (profundidade fixa = ordem do objeto:
+            // o maior indice fica mais perto). Passada 2: as camadas na ordem de sempre (sprites de cada profundidade e o
+            // cenario seguinte); cada tile so desenha onde o Z e exatamente o dele.
+            if (zAll) {
+                constexpr int kBandH = 56;
+                static_assert(sizeof g_mask >= size_t(kW) * kBandH * 2, "Z-buffer de uma faixa cabe em g_mask");
+                data_cache_hit_writeback_invalidate(g_mask, sizeof g_mask); // (o RDP escreve ali: nada da CPU pode voltar por cima)
+                const uint32_t zmem = PhysicalAddr(g_mask);
+                auto zOf = [&](const Obj &o) { return uint16_t((1023u - o.obj) * 8u + 8u); }; // (multiplos de 8: exatos no formato do Z)
+                g_priorityMark = 0;
+                for (unsigned n = 0; n < queued; ++n) texOf[n] = nullptr; // (cada tile buscado uma vez: Refetch nas outras)
+                // (os tiles de cada faixa, na ordem da fila, separados uma vez: as passadas nao percorrem a fila inteira)
+                // (no espaco das linhas de posse, que este caminho nao usa: cada faixa com ate queued indices de 16 bits)
+                uint16_t *bandList[4];
+                for (int b = 0; b < 4; ++b) bandList[b] = owned + size_t(b) * queued;
+                unsigned bandCount[4] = {};
+                for (unsigned n = 0; n < queued; ++n) {
+                    const Obj &o = queue[n];
+                    for (int b = (o.y < 0 ? 0 : o.y) / kBandH; b < 4 && b * kBandH < o.y + 16; ++b)
+                        bandList[b][bandCount[b]++] = uint16_t(n);
+                }
+                for (int b = 0; b < kH / kBandH; ++b) {
+                    const int y0 = b * kBandH, y1 = y0 + kBandH;
+                    ListFlush();
+                    g_clipFrom = y0; g_clipTo = y1; g_bandFrom = y0; g_bandTo = y1;
+                    const uint32_t zbase = zmem - uint32_t(kTop + y0) * kW * 2;
+                    // limpa o Z da faixa (como imagem de cor de 16 bits)
+                    rdpq_set_color_image_raw(0, zbase, FMT_RGBA16, kW, kTop + y1, kW * 2);
+                    rdpq_set_scissor(0, kTop + y0, kW, kTop + y1);
+                    rdpq_set_mode_fill(color_from_packed16(0xFFFC));
+                    rdpq_fill_rectangle(0, kTop + y0, kW, kTop + y1);
+                    rdpq_set_color_image(g_target);
+                    rdpq_set_z_image_raw(0, zbase);
+                    ResetGpuState(); // (modo normal, paletas e TMEM desconhecidas, corte na faixa)
+                    // A lista da faixa e escrita uma vez, por profundidade (0..3, depois os que so reivindicam), cada grupo
+                    // comecando com a sua profundidade fixa: a passada 1 envia tudo, a passada 2 cada grupo entre os cenarios.
+                    unsigned grp[6] = {};
+                    const bool reuse = g_list && g_rspTiles && g_listUsed + 2 * bandCount[b] + 8 <= kListCap;
+                    if (reuse) {
+                        ListFlush();
+                        const unsigned order5[5] = {0, 1, 2, 3, 5};
+                        for (unsigned gi = 0; gi < 5; ++gi) {
+                            grp[gi] = g_listUsed;
+                            int lastZ = -1;
+                            for (unsigned k = 0; k < bandCount[b]; ++k) {
+                                const unsigned n = bandList[b][k];
+                                const Obj &o = queue[n];
+                                if (o.depth != order5[gi]) continue;
+                                const uint16_t zz = zOf(o);
+                                if (zz != lastZ) { ListDepth(zz); lastZ = zz; }
+                                const uint8_t *tex = texOf[n] = Refetch(g_pool16, o.at, texOf[n]);
+                                BlitList(tex, 16, 16, 8, o.group, o.x, o.y, 16, 16, 0, 0, o.flipX, o.flipY);
+                            }
+                        }
+                        grp[5] = g_listUsed;
+                        g_listStart = g_listUsed; // (ja enviados abaixo: o ListFlush nao manda de novo)
+#ifdef CPS2RECOMP_N64
+                        data_cache_hit_writeback(g_list + grp[0] * 4, (grp[5] - grp[0]) * 16);
+#endif
+                    }
+                    // passada 1: so o Z (a cor volta igual: memoria * 1)
+                    rdpq_mode_blender(RDPQ_BLENDER((MEMORY_RGB, ZERO, MEMORY_RGB, ONE)));
+                    rdpq_mode_zbuf(true, true);
+                    rdpq_mode_zoverride(true, 0, 0);
+                    if (reuse) {
+                        ListSend(grp[0], grp[5] - grp[0]);
+                    } else {
+                        int lastZ = -1;
+                        for (unsigned k = 0; k < bandCount[b]; ++k) {
+                            const unsigned n = bandList[b][k];
+                            const Obj &o = queue[n];
+                            const uint16_t zz = zOf(o);
+                            if (zz != lastZ) { ListDepth(zz); lastZ = zz; }
+                            const uint8_t *tex = texOf[n] = Refetch(g_pool16, o.at, texOf[n]);
+                            BlitList(tex, 16, 16, 8, o.group, o.x, o.y, 16, 16, 0, 0, o.flipX, o.flipY);
+                        }
+                        ListFlush();
+                    }
+                    // passada 2
+                    for (unsigned depth = 0; depth < 4; ++depth) {
+                        ResetGpuState();
+                        rdpq_set_z_image_raw(0, zbase);
+                        rdpq_mode_zbuf(true, false);
+                        rdpq_mode_zmode(ZMODE_DECAL);
+                        rdpq_mode_zoverride(true, 0, 0);
+                        if (reuse) {
+                            ListSend(grp[depth], grp[depth + 1] - grp[depth]);
+                        } else {
+                            int lastZ = -1;
+                            for (unsigned k = 0; k < bandCount[b]; ++k) { // (so onde sao donos)
+                                const unsigned n = bandList[b][k];
+                                const Obj &o = queue[n];
+                                if (o.depth != depth) continue;
+                                const uint16_t zz = zOf(o);
+                                if (zz != lastZ) { ListDepth(zz); lastZ = zz; }
+                                const uint8_t *tex = texOf[n] = Refetch(g_pool16, o.at, texOf[n]);
+                                BlitList(tex, 16, 16, 8, o.group, o.x, o.y, 16, 16, 0, 0, o.flipX, o.flipY);
+                            }
+                            ListFlush();
+                        }
+                        rdpq_mode_zbuf(false, false);
+                        rdpq_mode_zmode(ZMODE_STANDARD);
+                        rdpq_mode_zoverride(false, 0, 0);
+                        if (depth < 3 && order[depth] && enabled(order[depth])) DrawPlane(v, int(order[depth]) - 1);
+                    }
+                }
+                ListFlush();
+                g_clipFrom = g_clipTo = 0; g_bandFrom = 0; g_bandTo = kH;
+                ResetGpuState();
+                stats.sceneUs += get_ticks_us() - t0;
+                return;
+            }
+#endif
             // Resolve sprite ownership once. Ordinary priorities are then composed by RDP layer order;
             // only non-monotonic masks require background opacity tests on the CPU.
             for(unsigned n=queued;n>0;n--){
@@ -1719,10 +1931,7 @@ struct N64Video {
                     const int y = o.y + dy;
                     if (g_rowGen[y] == g_rowGenNow) continue;
                     g_rowGen[y] = g_rowGenNow;
-                    memset(g_claimed[y], 0, sizeof g_claimed[y]);
-                    memset(g_priority[0][y], 0, sizeof g_priority[0][y]);
-                    memset(g_priority[1][y], 0, sizeof g_priority[1][y]);
-                    memset(g_priority[2][y], 0, sizeof g_priority[2][y]);
+                    memset(g_mask[y], 0, sizeof g_mask[y]);
                 }
                 const unsigned wordIdx = unsigned(left) / 32;
                 const unsigned shift = left & 31;
@@ -1734,11 +1943,11 @@ struct N64Video {
                         unsigned opacity = bits[o.flipY ? 15 - dy : dy];
                         if (o.flipX) opacity = Reverse16(opacity);
                         opacity = (opacity >> offset) & limit;
-                        uint32_t *cRow = &g_claimed[y][wordIdx];
-                        const uint32_t cFirst = cRow[0];
+                        MaskCell *cell = &g_mask[y][wordIdx];
+                        const uint32_t cFirst = cell[0].c;
                         unsigned occupied = cFirst >> shift;
                         if constexpr (crossesWord) {
-                            occupied |= cRow[1] << (32 - shift);
+                            occupied |= cell[1].c << (32 - shift);
                         }
                         const unsigned hidden = opacity & occupied;
                         const unsigned visible = opacity & ~occupied;
@@ -1749,17 +1958,14 @@ struct N64Video {
                             if (d >= 4) {
                                 mustPunchBits |= hidden;
                             } else {
-                                const uint32_t *b0Row = &g_priority[0][y][wordIdx];
-                                const uint32_t *b1Row = &g_priority[1][y][wordIdx];
-                                const uint32_t *vRow = &g_priority[2][y][wordIdx];
-                                unsigned val = vRow[0] >> shift;
-                                unsigned d0 = b0Row[0] >> shift;
-                                unsigned d1 = b1Row[0] >> shift;
+                                unsigned val = cell[0].p[2] >> shift;
+                                unsigned d0 = cell[0].p[0] >> shift;
+                                unsigned d1 = cell[0].p[1] >> shift;
                                 if constexpr (crossesWord) {
                                     const unsigned rem = 32 - shift;
-                                    val |= vRow[1] << rem;
-                                    d0 |= b0Row[1] << rem;
-                                    d1 |= b1Row[1] << rem;
+                                    val |= cell[1].p[2] << rem;
+                                    d0 |= cell[1].p[0] << rem;
+                                    d1 |= cell[1].p[1] << rem;
                                 }
                                 unsigned uncovered = ~val;
                                 if (d == 1) uncovered |= (~d1 & ~d0);
@@ -1770,19 +1976,19 @@ struct N64Video {
                         }
                         if (visible) {
                             const uint32_t loMask = visible << shift;
-                            cRow[0] = cFirst | loMask;
+                            cell[0].c = cFirst | loMask;
                             if constexpr (crossesWord) {
-                                cRow[1] |= visible >> (32 - shift);
+                                cell[1].c |= visible >> (32 - shift);
                             }
                             if (d < 4) {
-                                g_priority[2][y][wordIdx] |= loMask;
-                                if (d & 1) g_priority[0][y][wordIdx] |= loMask;
-                                if (d & 2) g_priority[1][y][wordIdx] |= loMask;
+                                cell[0].p[2] |= loMask;
+                                if (d & 1) cell[0].p[0] |= loMask;
+                                if (d & 2) cell[0].p[1] |= loMask;
                                 if constexpr (crossesWord) {
                                     const uint32_t hiMask = visible >> (32 - shift);
-                                    g_priority[2][y][wordIdx + 1] |= hiMask;
-                                    if (d & 1) g_priority[0][y][wordIdx + 1] |= hiMask;
-                                    if (d & 2) g_priority[1][y][wordIdx + 1] |= hiMask;
+                                    cell[1].p[2] |= hiMask;
+                                    if (d & 1) cell[1].p[0] |= hiMask;
+                                    if (d & 2) cell[1].p[1] |= hiMask;
                                 }
                             }
                         }
@@ -1802,10 +2008,7 @@ struct N64Video {
                     bool any = false;
                     for (int gx = 0; gx < kW / 8; ++gx) if (cells[gx]) { any = true; break; }
                     if (!any) continue;
-                    const size_t bytes = 8 * sizeof g_priority[0][0];
-                    memset(g_priority[0][gy * 8], 0, bytes);
-                    memset(g_priority[1][gy * 8], 0, bytes);
-                    memset(g_priority[2][gy * 8], 0, bytes);
+                    for (int y = gy * 8; y < gy * 8 + 8; ++y) for (auto &m : g_mask[y]) m.p[0] = m.p[1] = m.p[2] = 0;
                 }
             }
             const uint32_t tOwned = get_ticks_us();
@@ -1862,8 +2065,8 @@ struct N64Video {
                     auto*src=tex+(o.flipY?15-dy:dy)*8;
                     unsigned visible=rows[dy]>>offset;
                     if(irregular){
-                        const unsigned hidden = BackgroundHidden(o.mask, RowBits(g_priority[0][y], left),
-                            RowBits(g_priority[1][y], left), RowBits(g_priority[2][y], left));
+                        const unsigned hidden = BackgroundHidden(o.mask, RowBits(PriorityRow(0, y), left),
+                            RowBits(PriorityRow(1, y), left), RowBits(PriorityRow(2, y), left));
                         if (visible & hidden) unchanged = false;
                         visible &= ~hidden;
                     }
@@ -1892,7 +2095,7 @@ struct N64Video {
             {const uint32_t t=get_ticks_us();stats.spriteUs+=(t-tOwned)-(stats.backgroundUs-bg0);stats.sceneUs+=t-t0;}
             return;
         }
-        if (needBgMask) memset(g_priority, 0, sizeof g_priority);
+        if (needBgMask) for (auto &row : g_mask) for (auto &m : row) m.p[0] = m.p[1] = m.p[2] = 0;
         // Draw the backgrounds and retain their opacity/priority only where sprites can touch them.
         for(int n=0;n<3;n++)if(order[n]&&enabled(order[n])){
             g_priorityMark=1u<<n;DrawPlane(v,int(order[n])-1);
@@ -1916,14 +2119,14 @@ struct N64Video {
                 unsigned opaque = opacity[row];
                 if (o.flipX) opaque = Reverse16(opaque);
                 opaque=(opaque>>offset)&limit;
-                unsigned visible=opaque&~RowBits(g_claimed[y],left);
-                Claim(g_claimed[y],left,opaque);
+                unsigned visible=opaque&~RowBits(ClaimRow(y),left);
+                Claim(ClaimRow(y),left,opaque);
                 if(visible!=opaque)unchanged=false;
                 if(!visible)continue;
                 if(!ddsom::g_options.videoFastPaths||o.mask){
                     if(ddsom::g_options.videoFastPaths&&o.mask==255){unchanged=false;continue;}
-                    const unsigned hidden = BackgroundHidden(o.mask, RowBits(g_priority[0][y], left),
-                        RowBits(g_priority[1][y], left), RowBits(g_priority[2][y], left));
+                    const unsigned hidden = BackgroundHidden(o.mask, RowBits(PriorityRow(0, y), left),
+                        RowBits(PriorityRow(1, y), left), RowBits(PriorityRow(2, y), left));
                     if(visible&hidden)unchanged=false;
                     visible&=~hidden;if(!visible)continue;
                 }

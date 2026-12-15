@@ -10,6 +10,7 @@
 #   w1: [31..30] tamanho (0: 16x8, 1: 16x16, 2: 32x32)  [25] flipY  [24] flipX  [23..0] x0 << 12 | y0  (superior)
 #   w2: s0 << 16 | t0 (10.5)
 #   w3: endereco fisico do tile CI4 (RDRAM)
+# Entrada de tamanho 3: so SET_PRIM_DEPTH com w2 (z << 16 | dz), para o caminho com Z-buffer dos sprites.
 ##############################################################################
 #include <rsp_queue.inc>
 #include <rdpq_macros.h>
@@ -196,6 +197,16 @@ DDT_NextEntry:
     nop
     lw a0, 0(s1)
     lw a1, 4(s1)
+    # tamanho 3: so a profundidade fixa dos proximos retangulos (SET_PRIM_DEPTH, w2 = z << 16 | dz)
+    srl t6, a1, 30
+    li t8, 3
+    bne t6, t8, DDT_Tile
+    lui t3, 0x2E00
+    lw t4, 8(s1)
+    emit8 t3, t4
+    b DDT_Advance
+    nop
+DDT_Tile:
 
     ##### paleta (TlutSlot) #####
     lw v0, %lo(DDT_CLOCK)
@@ -437,6 +448,7 @@ DDT_Loaded:
     jal DDT_Use
     li t9, 0x301                            # pipe, TMEM, tile 0
 
+DDT_Advance:
     addiu s1, s1, 16
     addiu s2, s2, -1
     li t0, %lo(DDT_OUT_BUF) + 512 - 176     # cabe mais uma entrada completa?
