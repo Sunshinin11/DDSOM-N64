@@ -1,0 +1,278 @@
+diff --git a/ares/n64/cartridge/flash.cpp b/ares/n64/cartridge/flash.cpp
+index ad66cb125..25cba2272 100644
+--- a/ares/n64/cartridge/flash.cpp
++++ b/ares/n64/cartridge/flash.cpp
+@@ -263,6 +263,7 @@ auto Cartridge::Flash::finish() -> void {
+ }
+ 
+ auto Cartridge::Flash::serialize(serializer& s) -> void {
++  if(stateV152) { u32 m; u64 st; u32 src, off; s(m); s(st); s(src); s(off); return; }
+   Memory::Writable::serialize(s);
+   s((u32&)mode);
+   s(status);
+diff --git a/ares/n64/cpu/cpu.hpp b/ares/n64/cpu/cpu.hpp
+index 29452abf7..1f75f95f0 100644
+--- a/ares/n64/cpu/cpu.hpp
++++ b/ares/n64/cpu/cpu.hpp
+@@ -1,3 +1,4 @@
++#include <unordered_map>
+ //NEC VR4300
+ 
+ struct CPU : Thread {
+@@ -1593,6 +1594,11 @@ struct CPU : Thread {
+     auto clearStats() -> void;
+     auto now() -> u64;   //master-clock wall timebase (the CPU is primary, runs continuously)
+   } profiler;
++  //(DDSOM: histogram of data cache fills by 16-byte line, and of which line each fill evicted)
++  bool dfillHistOn = false;
++  std::unordered_map<u32, u32> dfillHist;
++  std::unordered_map<u64, u32> dfillPairs;
++  std::unordered_map<u64, u32> dfillPcs; //(line << 32 | pc of the instruction that missed)
+ 
+   //exectrace.cpp — CPU execution trace for offline instruction-cache analysis.
+   //While active, writes executed KSEG0 PC ranges, icache line fills, frame marks
+diff --git a/ares/n64/cpu/dcache.cpp b/ares/n64/cpu/dcache.cpp
+index 051a6dd9e..8578c77c4 100644
+--- a/ares/n64/cpu/dcache.cpp
++++ b/ares/n64/cpu/dcache.cpp
+@@ -5,6 +5,11 @@ auto CPU::DataCache::Line::hit(u32 paddr) const -> bool {
+ 
+ auto CPU::DataCache::Line::fill(u32 paddr) -> void {
+   const u32 tag = paddr & ~0x0000'0fffu;
++  if(unlikely(cpu.dfillHistOn)) {
++    cpu.dfillHist[tag | index]++;
++    cpu.dfillPcs[(u64)(tag | index) << 32 | (u32)cpu.ipu.pc]++;
++    if(valid()) cpu.dfillPairs[(u64)(tag | index) << 32 | ((tagKey & ~0x0000'0fffu) | index)]++;
++  }
+   profileEvict();  //the content being replaced
+   eventId = cpu.profileCacheFill(Profiler::CacheDFill, tag | index);
+ #if ARES_DEBUG_TOOLS
+diff --git a/ares/n64/cpu/serialization.cpp b/ares/n64/cpu/serialization.cpp
+index 47051a464..d341ed64b 100644
+--- a/ares/n64/cpu/serialization.cpp
++++ b/ares/n64/cpu/serialization.cpp
+@@ -70,7 +70,7 @@ auto CPU::serialize(serializer& s) -> void {
+   s(scc.badVirtualAddress);
+   s(scc.count);
+   s(scc.compare);
+-  s(countClock);
++  if(!stateV152) s(countClock); else countClock = Thread::clock;
+   s(scc.status.interruptEnable);
+   s(scc.status.exceptionLevel);
+   s(scc.status.errorLevel);
+@@ -114,7 +114,8 @@ auto CPU::serialize(serializer& s) -> void {
+   s(scc.xcontext.pageTableEntryBase);
+   s(scc.parityError.diagnostic);
+   s(scc.cacheError.unused);
+-  s(scc.tagLo.value);
++  if(!stateV152) s(scc.tagLo.value);
++  else { n2 st; n32 pa; s(st); s(pa); scc.tagLo.value = 0; scc.tagLo.value.bit(6,7) = st; scc.tagLo.value.bit(8,27) = pa >> 12; }
+   s(scc.epcError);
+   s(scc.latch);
+   s(scc.nmiPending);
+diff --git a/ares/n64/pi/serialization.cpp b/ares/n64/pi/serialization.cpp
+index 16f5ba279..3b18cbcca 100644
+--- a/ares/n64/pi/serialization.cpp
++++ b/ares/n64/pi/serialization.cpp
+@@ -20,6 +20,7 @@ auto PI::serialize(serializer& s) -> void {
+   s(bsd2.pageSize);
+   s(bsd2.releaseDuration);
+ 
++  if(stateV152) return;
+   s(busDevice);
+   s(busTiming.latency);
+   s(busTiming.pulseWidth);
+diff --git a/ares/n64/rdram/serialization.cpp b/ares/n64/rdram/serialization.cpp
+index 51294b1a9..c61e521cd 100644
+--- a/ares/n64/rdram/serialization.cpp
++++ b/ares/n64/rdram/serialization.cpp
+@@ -1,5 +1,13 @@
+ auto RDRAM::serialize(serializer& s) -> void {
+   s(ram);
++  if(stateV152) {
++    for(auto& chip : chips) {
++      n32 t[11]; for(auto& v : t) s(v);
++      chip.deviceType = t[0]; chip.delay = t[2]; chip.mode = t[3]; chip.refreshInterval = t[4]; chip.refreshRow = t[5];
++      chip.rasInterval = t[6]; chip.minInterval = t[7]; chip.addressSelect = t[8]; chip.deviceManufacturer = t[9]; chip.currentControl = t[10];
++    }
++    return;
++  }
+   s(mapIdentity);
+   for(auto& chip : chips) {
+     s(chip.present);
+diff --git a/ares/n64/ri/serialization.cpp b/ares/n64/ri/serialization.cpp
+index 93287f081..91ce0461d 100644
+--- a/ares/n64/ri/serialization.cpp
++++ b/ares/n64/ri/serialization.cpp
+@@ -5,6 +5,7 @@ auto RI::serialize(serializer& s) -> void {
+   s(io.select);
+   s(io.refresh);
+   s(io.latency);
++  if(stateV152) { n32 r, w; s(r); s(w); return; }
+   s(io.error);
+   s(io.bankStatus);
+   s(io.currentLoaded);
+diff --git a/ares/n64/system/serialization.cpp b/ares/n64/system/serialization.cpp
+index db2f7a502..c86a1d0c7 100644
+--- a/ares/n64/system/serialization.cpp
++++ b/ares/n64/system/serialization.cpp
+@@ -1,4 +1,5 @@
+ static const string SerializerVersion = "v153";
++bool stateV152 = false;  //(ares-test: estado salvo por um ares-64 v152; os campos novos ficam com o valor do boot)
+ 
+ auto System::serialize(bool synchronize) -> serializer {
+   serializer s;
+@@ -29,9 +30,28 @@ auto System::unserialize(serializer& s) -> bool {
+   s(description);
+ 
+   if(signature != SerializerSignature) return false;
+-  if(string{version} != SerializerVersion) return false;
++  //(ares-test: tambem aceita v152, igual a v153 sem o estado do gerador aleatorio)
++  bool v152 = string{version} == "v152";
++  if(string{version} != SerializerVersion && !v152) return false;
+ 
++  //(v152: campos que o estado antigo nao tem ficam como o boot desta mesma ROM os deixou, nao como o power() os zera)
++  RDRAM::Chip keepChips[4]; for(u32 n : range(4)) keepChips[n] = rdram.chips[n];
++  auto keepMap = rdram.mapIdentity; auto keepRi = ri.io; auto keepWarn = ri.refreshWarned;
+   if(synchronize) power(/* reset = */ false);
++  stateV152 = v152;
++  if(v152) {
++    s(queue); s(cartridge); s(controllerPort1); s(controllerPort2); s(controllerPort3); s(controllerPort4);
++    s(rdram); s(mi); s(vi); s(ai); s(pi); s(pif); s(cic); s(ri); s(si); s(cpu); s(rdp); s(rsp); s(dd); s(aleck64);
++    stateV152 = false;
++    rdram.mapIdentity = keepMap;
++    for(u32 n : range(4)) {
++      auto& c = rdram.chips[n]; auto& k = keepChips[n];
++      c.present = k.present; c.enable = k.enable; c.autoCurrent = k.autoCurrent; c.deviceID = k.deviceID; c.writeDelay = k.writeDelay;
++      c.cci = k.cci; c.ccInternal = k.ccInternal; c.ccLow = k.ccLow; c.ccHigh = k.ccHigh; c.deviceIDReg = k.deviceIDReg; c.row = k.row;
++    }
++    ri.io.error = keepRi.error; ri.io.bankStatus = keepRi.bankStatus; ri.io.currentLoaded = keepRi.currentLoaded; ri.refreshWarned = keepWarn;
++    return true;
++  }
+   serialize(s, synchronize);
+   return true;
+ }
+diff --git a/ares/n64/system/system.hpp b/ares/n64/system/system.hpp
+index 32b84ce49..1615b4eaf 100644
+--- a/ares/n64/system/system.hpp
++++ b/ares/n64/system/system.hpp
+@@ -62,6 +62,7 @@ private:
+ 
+ extern System system;
+ extern Random random;
++extern bool stateV152;
+ 
+ auto Model::Nintendo64() -> bool { return system.model() == System::Model::Nintendo64; }
+ auto Model::Aleck64() -> bool { return system.model() == System::Model::Aleck64; }
+diff --git a/test-runner/js-host.cpp b/test-runner/js-host.cpp
+index d9988b7d9..fef0f61a7 100644
+--- a/test-runner/js-host.cpp
++++ b/test-runner/js-host.cpp
+@@ -279,6 +279,31 @@ auto js_pause(JSContext*, JSValueConst, int, JSValueConst*) -> JSValue {
+   return JS_UNDEFINED;
+ }
+ 
++auto js_cpuPc(JSContext* c, JSValueConst, int, JSValueConst*) -> JSValue {
++  return JS_NewFloat64(c, (double)(u32)ares::Nintendo64::cpu.ipu.pc);
++}
++
++//readMem(physAddr, len, path): bytes da RDRAM em ordem do console (big-endian), gravados num arquivo
++auto js_readMem(JSContext* c, JSValueConst, int argc, JSValueConst* argv) -> JSValue {
++  u32 addr = 0, len = 0;
++  JS_ToUint32(c, &addr, argv[0]); JS_ToUint32(c, &len, argv[1]);
++  const char* p = JS_ToCString(c, argv[2]);
++  if(!p) return throwError(c, "readMem(addr, len, path)");
++  nall::string path = p; JS_FreeCString(c, p);
++  std::vector<u8> buf(len);
++  for(u32 i = 0; i < len; i++) buf[i] = (u8)ares::Nintendo64::rdram.ram.read<ares::Nintendo64::Byte>((addr & 0x1FFFFFFF) + i, ares::Nintendo64::RBusDevice::UNKNOWN);
++  if(!nall::file::write(path, {buf.data(), (u64)len})) return throwError(c, "write failed");
++  return JS_UNDEFINED;
++}
++
++auto js_loadState(JSContext* c, JSValueConst, int argc, JSValueConst* argv) -> JSValue {
++  const char* p = argc > 0 ? JS_ToCString(c, argv[0]) : nullptr;
++  if(!p) return throwError(c, "loadState(path)");
++  nall::string path = p; JS_FreeCString(c, p);
++  if(auto error = emulatorRunner.loadState(path)) return throwError(c, error);
++  return JS_UNDEFINED;
++}
++
+ auto js_resume(JSContext*, JSValueConst, int, JSValueConst*) -> JSValue {
+   emulatorRunner.paused = false;
+   return JS_UNDEFINED;
+@@ -461,6 +486,28 @@ auto js_cpuProfile(JSContext* c, JSValueConst, int, JSValueConst*) -> JSValue {
+ #endif
+ }
+ 
++//ares.dcacheHistStart(): clear and start the data cache fill histogram
++auto js_dcacheHistStart(JSContext* c, JSValueConst, int, JSValueConst*) -> JSValue {
++  auto& cpu = ares::Nintendo64::cpu;
++  cpu.dfillHist.clear(); cpu.dfillPairs.clear(); cpu.dfillPcs.clear(); cpu.dfillHistOn = true;
++  return JS_UNDEFINED;
++}
++//ares.dcacheHistWrite(path): stop and write "F line count" and "P line evicted count" rows (physical addresses, hex)
++auto js_dcacheHistWrite(JSContext* c, JSValueConst, int argc, JSValueConst* argv) -> JSValue {
++  auto& cpu = ares::Nintendo64::cpu;
++  cpu.dfillHistOn = false;
++  const char* path = argc > 0 ? JS_ToCString(c, argv[0]) : nullptr;
++  if(!path) return JS_ThrowTypeError(c, "path required");
++  FILE* f = fopen(path, "w");
++  if(f) {
++    for(auto& [k, v] : cpu.dfillHist) fprintf(f, "F %08x %u\n", k, v);
++    for(auto& [k, v] : cpu.dfillPairs) fprintf(f, "P %08x %08x %u\n", (u32)(k >> 32), (u32)k, v);
++    for(auto& [k, v] : cpu.dfillPcs) fprintf(f, "C %08x %08x %u\n", (u32)(k >> 32), (u32)k, v);
++    fclose(f);
++  }
++  JS_FreeCString(c, path);
++  return JS_UNDEFINED;
++}
+ auto js_cpuCacheStats(JSContext* c, JSValueConst, int, JSValueConst*) -> JSValue {
+   if(!emulatorRunner.loaded()) return throwError(c, "no ROM loaded");
+   auto& p = ares::Nintendo64::cpu.profile;
+@@ -1371,12 +1418,17 @@ auto jsHostInit(const std::vector<string>& scriptArgs) -> bool {
+   setFn(g_ctx, ares, "cpuTraceStart", js_cpuTraceStart, 2);
+   setFn(g_ctx, ares, "cpuTraceStop", js_cpuTraceStop, 0);
+   setFn(g_ctx, ares, "cpuCacheStats", js_cpuCacheStats, 0);
++  setFn(g_ctx, ares, "dcacheHistStart", js_dcacheHistStart, 0);
++  setFn(g_ctx, ares, "dcacheHistWrite", js_dcacheHistWrite, 1);
+   setFn(g_ctx, ares, "cpuProfileStart", js_cpuProfileStart, 0);
+   setFn(g_ctx, ares, "cpuProfile", js_cpuProfile, 0);
+   setFn(g_ctx, ares, "writeFile", js_writeFile, 2);
+   setFn(g_ctx, ares, "fileSha256", js_fileSha256, 1);
+   setFn(g_ctx, ares, "controller", js_controller, 1);
+   setFn(g_ctx, ares, "screenshot", js_screenshot, 0);
++  setFn(g_ctx, ares, "loadState", js_loadState, 1);
++  setFn(g_ctx, ares, "cpuPc", js_cpuPc, 0);
++  setFn(g_ctx, ares, "readMem", js_readMem, 3);
+   setFn(g_ctx, ares, "loadImage", js_loadImage, 1);
+   setFn(g_ctx, ares, "depthBuffer", js_depthBuffer, 3);
+   setFn(g_ctx, ares, "startAudio", js_startAudio, 1);
+diff --git a/test-runner/runner.cpp b/test-runner/runner.cpp
+index 680336351..100b0b2d5 100644
+--- a/test-runner/runner.cpp
++++ b/test-runner/runner.cpp
+@@ -610,3 +610,12 @@ auto EmulatorRunner::rspTraceCommand(const nall::string& name, s32 ovl, s32 cmd,
+   return err;
+ #endif
+ }
++
++auto EmulatorRunner::loadState(const nall::string& path) -> nall::string {
++  if(!root) return "no ROM loaded";
++  auto memory = nall::file::read(path);
++  if(memory.empty()) return "state file empty or missing";
++  serializer state{memory.data(), (u32)memory.size()};
++  if(!root->unserialize(state)) return "unserialize failed (different ROM or ares version?)";
++  return {};
++}
+diff --git a/test-runner/runner.hpp b/test-runner/runner.hpp
+index 5028eea1d..d35cae2ac 100644
+--- a/test-runner/runner.hpp
++++ b/test-runner/runner.hpp
+@@ -69,6 +69,7 @@ struct EmulatorRunner : ares::Platform {
+   //presented yet, it advances until one arrives when mayAdvance is set, and fails
+   //otherwise. Returns an error message or "".
+   auto screenshot(ScreenshotResult& out, bool mayAdvance) -> nall::string;
++  auto loadState(const nall::string& path) -> nall::string;
+ 
+   //--- depth buffer --------------------------------------------------------
+   struct DepthResult {

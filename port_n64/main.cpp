@@ -181,6 +181,9 @@ int main() {
     ddsom::g_options.audio=DDSOM_PROFILE==1?ddsom::AudioMode::NativeDriver:DDSOM_PROFILE==2?ddsom::AudioMode::Silent:ddsom::AudioMode::Recorded;
     ddsom::g_options.accurateVideo=DDSOM_PROFILE!=4;
     ddsom::g_options.videoFastPaths=DDSOM_PROFILE==0||DDSOM_PROFILE>=5;
+#ifdef DDSOM_EXACT_VIDEO // (medicao: o desenhista exato de referencia, sem os atalhos de posse)
+    ddsom::g_options.videoFastPaths=false;
+#endif
     ddsom::g_options.save=DDSOM_PROFILE==0||DDSOM_PROFILE==7;
     g_profileNative=false; // (ligado so na janela do amostrador, abaixo)
 #if DDSOM_LOG
@@ -239,6 +242,41 @@ int main() {
     board->programSize = program.size;
     board->Reset();
     board->optimizePolling=DDSOM_PROFILE==0||DDSOM_PROFILE>=6;
+#ifdef DDSOM_BOARD_SNAP
+    // (medicao: comeca de um retrato da placa tirado de um savestate do ares-64 na mesma versao do port, em rom:/board_snap.bin,
+    //  copiado durante o desenho de um quadro; mesma estrutura NativeBoard, entao os campos sao copiados pelo offsetof deste
+    //  build. So o estado do jogo: ponteiros, caches e o motor de som ficam como o Reset os deixou)
+    {
+        FILE *f = fopen("rom:/board_snap.bin", "rb");
+        assertf(f, "board_snap.bin ausente");
+        // (lido campo a campo direto do arquivo: o heap nao tem 300 KB livres)
+        NativeBoard &b = *board;
+        auto rd = [&](void *dst, size_t off, size_t n) { fseek(f, long(off), SEEK_SET); assertf(fread(dst, 1, n, f) == n, "board_snap.bin curto"); };
+#define SNAP(field) rd(&b.field, offsetof(NativeBoard, field), sizeof b.field)
+        SNAP(ram); SNAP(videoRam); SNAP(objectRam); SNAP(extraRam); SNAP(soundRam); SNAP(cpsA); SNAP(cpsB); SNAP(objectRegs);
+        SNAP(objectBank); SNAP(objects); SNAP(lastObject); SNAP(priorityControl); SNAP(palette);
+        SNAP(schedulerPassSeen); SNAP(schedulerWorked); SNAP(passRun); SNAP(passState); SNAP(passWrites); SNAP(passHashNow);
+        rd(b.eeprom.words, offsetof(NativeBoard, eeprom) + offsetof(Eeprom, words), sizeof b.eeprom.words);
+#undef SNAP
+        b.paletteChanged = true; b.palettePagesChanged = 0x3F;
+        b.pollValid = false;
+        alignas(16) static uint8_t cpuRaw[sizeof(M68K)];
+        rd(cpuRaw, offsetof(NativeBoard, cpu), sizeof cpuRaw);
+        fclose(f);
+        const auto &s = *reinterpret_cast<const NativeBoard *>(cpuRaw - offsetof(NativeBoard, cpu));
+        M68K &c = b.cpu; const M68K &o = s.cpu;
+        memcpy(c.d, o.d, sizeof c.d); memcpy(c.a, o.a, sizeof c.a);
+        c.otherSP = o.otherSP; c.writeHash = o.writeHash; c.pc = o.pc;
+        c.flagC = o.flagC; c.flagV = o.flagV; c.flagZ = o.flagZ; c.flagN = o.flagN; c.flagX = o.flagX;
+        c.supervisor = o.supervisor; c.trace = o.trace; c.interruptMask = o.interruptMask; c.stopped = o.stopped;
+        c.cycles = o.cycles; c.budget = o.budget;
+        c.waitCycles = o.waitCycles; c.waitResume = o.waitResume; c.waitStack = o.waitStack; c.waitClears = o.waitClears; c.waitArmed = o.waitArmed;
+        c.SetInterruptLevel(o.InterruptLevel());
+        c.objWrite = b.objectRam[b.objectBank ^ 1];
+        debugf("[SNAP] placa carregada: pc=%06lx ciclos=%llu\n", (unsigned long)c.pc, (unsigned long long)c.cycles);
+        { heap_stats_t hs; sys_get_heap_stats(&hs); debugf("[SNAP] heap livre=%d usado=%d total=%d\n", hs.free, hs.used, hs.total); }
+    }
+#endif
     Status("rodando");
     rdpq_text_register_font(FONT_BUILTIN_DEBUG_MONO, rdpq_font_load_builtin(FONT_BUILTIN_DEBUG_MONO));
 
@@ -314,6 +352,9 @@ int main() {
                 h = (h ^ board->cpu.pc) * 16777619u;
                 debugf("[STATE] f=%lu h=%08lx\n", (unsigned long)frames, (unsigned long)h);
             }
+#endif
+#ifdef DDSOM_BOARD_SNAP
+            if ((frames % 120) == 0) { heap_stats_t hs; sys_get_heap_stats(&hs); debugf("[SNAP] f=%lu heap livre=%d\n", (unsigned long)frames, hs.free); }
 #endif
             uint32_t audioInside=TICKS_TO_US(ddsom::AudioTimeTicks()-audioBefore);pureLogic+=dt>audioInside?dt-audioInside:0;
             sumLogic+=dt;if(dt>maxLogic)maxLogic=dt;logicFrames++;winLogic++;nextLogic+=logicPeriod;
