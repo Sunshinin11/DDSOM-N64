@@ -124,6 +124,14 @@ namespace {
 #define g_bandFrom (g_rh.bandFrom)
 #define g_bandTo (g_rh.bandTo)
 #define g_priorityMark (g_rh.priorityMark)
+    // Espelhado: o primeiro pixel le o texel w - 1 (o retangulo do RDP le S, S - 1, ...). Antes comecava em w, fora do
+    // tile: o RDP prendia no ultimo texel, a primeira coluna (ou linha) saia repetida e a ultima sumia, e a posse pixel a
+    // pixel da CPU, que conta o espelho certo, ficava 1 pixel fora do que o RDP desenhava. -DDDSOM_OLD_FLIP: como antes.
+#ifdef DDSOM_OLD_FLIP
+    constexpr int kFlipTexel = 0;
+#else
+    constexpr int kFlipTexel = 1;
+#endif
 #define g_tlut (g_rh.tlut)
 #define g_tilesOvl (g_rh.tilesOvl)
 #define g_list (g_rh.list)
@@ -549,7 +557,7 @@ namespace {
         // Mesmo resultado de rdpq_texture_rectangle_scaled: os incrementos sao sempre +-1.0 (tile 1:1), sem divisoes nem float.
         // (verificado contra a versao do libdragon em 5 milhoes de casos: palavras de comando identicas)
         int32_t X0 = x * 4, Y0 = (y + g_top) * 4, X1 = (x + w) * 4, Y1 = (y + g_top + h) * 4;
-        int32_t S = (flipX ? s0 + w : s0) * 32, T = (flipY ? t0 + h : t0) * 32;
+        int32_t S = (flipX ? s0 + w - kFlipTexel : s0) * 32, T = (flipY ? t0 + h - kFlipTexel : t0) * 32;
         const int32_t dsdx = flipX ? -1024 : 1024, dtdy = flipY ? -1024 : 1024;
         if (w > 0 && h > 0) {
             if (X0 < 0) { S -= X0 * (dsdx >> 7); X0 = 0; }
@@ -600,7 +608,7 @@ namespace {
         const int code =(tw == 16 && th == 8 && stride == 8) ? 0 : (tw == 16 && th == 16 && stride == 8) ? 1
                        : (tw == 32 && th == 32 && stride == 16) ? 2 : -1;
         int32_t X0 = x * 4, Y0 = (y + g_top) * 4, X1 = (x + w) * 4, Y1 = (y + g_top + h) * 4;
-        int32_t S = (flipX ? s0 + w : s0) * 32, T = (flipY ? t0 + h : t0) * 32;
+        int32_t S = (flipX ? s0 + w - kFlipTexel : s0) * 32, T = (flipY ? t0 + h - kFlipTexel : t0) * 32;
         const int32_t dsdx = flipX ? -1024 : 1024, dtdy = flipY ? -1024 : 1024;
         if (w > 0 && h > 0) {
             if (X0 < 0) { S -= X0 * (dsdx >> 7); X0 = 0; }
