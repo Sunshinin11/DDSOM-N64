@@ -10,6 +10,16 @@ Port nativo do arcade da Capcom (CPS-2) para o Nintendo 64. O programa do 68000 
 |---|---|
 | ![Chefe com fogo](docs/media/fogo.png) | ![Escorpião](docs/media/escorpiao.png) |
 | ![Harpia](docs/media/harpia.png) | ![Lojinha](docs/media/loja.png) |
+| ![Escolha de personagem](docs/media/selecao.png) | ![Vila](docs/media/vila.png) |
+
+## Novidades da v1.0.1
+
+- **Estável no console:** o jogo não trava mais ao abrir a escolha de personagem nem ao confirmar o herói. Testado em um Nintendo 64 real.
+- **Tela do nome corrigida:** os gráficos não aparecem mais embaralhados depois da primeira fase.
+- **Abertura com o logo da libdragon** (Start pula).
+- **Tela de erro honesta:** se algo parar, ela mostra o motivo em vez de "Out of memory".
+
+![Tela do nome](docs/media/nome.png)
 
 ## O que melhorou na v1.0.0
 

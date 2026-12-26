@@ -10,6 +10,16 @@ Native port of the Capcom arcade game (CPS-2) to the Nintendo 64. The 68000 prog
 |---|---|
 | ![Boss with fire](docs/media/fogo.png) | ![Scorpion](docs/media/escorpiao.png) |
 | ![Harpy](docs/media/harpia.png) | ![Shop](docs/media/loja.png) |
+| ![Character select](docs/media/selecao.png) | ![Village](docs/media/vila.png) |
+
+## What is new in v1.0.1
+
+- **Stable on console:** the game no longer freezes when the character select opens or when a hero is confirmed. Tested on a real Nintendo 64.
+- **Name entry fixed:** the graphics are no longer scrambled after the first stage.
+- **libdragon logo** at power-on (Start skips it).
+- **Honest error screen:** if something stops, it shows the reason instead of "Out of memory".
+
+![Name entry](docs/media/nome.png)
 
 ## What got better in v1.0.0
 
