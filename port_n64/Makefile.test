@@ -16,6 +16,7 @@ N64_CFLAGS += -Wno-error
 # (medicoes: defines extras, ex. DDSOM_EXTRA=-DDDSOM_PLANE_STATS; apagar os .o afetados ao trocar)
 N64_CXXFLAGS += $(DDSOM_EXTRA)
 N64_LDFLAGS += --wrap=audio_write_end
+N64_LDFLAGS += --wrap=__rsp_crash
 # Funcoes quentes juntas e sem conflito no cache de instrucoes do VR4300 (16 KB, mapeamento direto): gerado por tools/hot_layout.py
 HOT_LD ?= hot.ld
 HOT_PAD := $(wildcard hotpad.cpp)

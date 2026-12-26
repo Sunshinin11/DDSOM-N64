@@ -20,5 +20,6 @@ void RdpVideoInit(uint32_t gfxPi, size_t gfxSize, const uint8_t *empty);
 void RdpVideoDraw(NativeBoard &video, Stats &stats, void*target=nullptr);
 void RdpVideoSetTest(bool tlutMap, bool tmemCache); // (teste: L e R)
 void RdpVideoSetHide(bool sprites, bool planes);    // (painel de medicao: esconde sprites / cenarios)
+void RdpVideoReleaseImages(); // (tela de erro: devolve ao heap as imagens dos cenarios)
 void RdpVideoSetRspTiles(bool on);                  // (cenarios pelo RSP, rsp_tiles.S; desligado = caminho antigo, para comparar)
 } // namespace cps2recomp

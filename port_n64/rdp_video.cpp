@@ -100,8 +100,6 @@ namespace {
         size_t gfxSize = 0;
         const uint8_t *empty = nullptr; // 1 bit por meio bloco de 64 bytes
         uint32_t frame = 1, frameStart = 1, doneSeg = 0;
-        unsigned fetchSinceCheckpoint = 0;
-        int checkpointCount = 0;
         Stats *stats = nullptr;
         surface_t *target = nullptr;
         int top = kTop;
@@ -121,8 +119,6 @@ namespace {
 #define g_frame (g_rh.frame)
 #define g_frameStart (g_rh.frameStart)
 #define g_doneSeg (g_rh.doneSeg)
-#define g_fetchSinceCheckpoint (g_rh.fetchSinceCheckpoint)
-#define g_checkpointCount (g_rh.checkpointCount)
 #define g_stats (g_rh.stats)
 #define g_target (g_rh.target)
 #define g_top (g_rh.top)
@@ -151,15 +147,10 @@ namespace {
 #define g_listUsed (g_rh.listUsed)
 #define g_listStart (g_rh.listStart)
     inline uint8_t EmptyByte(unsigned at) { return g_empty[at]; }
-    // Reuso dos tiles dos depositos sem parar a CPU: um tile marcado com um trecho (g_frame) ja lido pelo RDP pode
-    // ser trocado. Quando um deposito ja usou 1/4 dos lugares no quadro, um "checkpoint" vai na fila sem esperar
-    // (rdpq_fence + syncpoint: passa quando o RDP terminou tudo o que veio antes); quando o deposito lota, os tiles
-    // dos trechos de checkpoints ja passados sao reaproveitados, e so se nenhum passou a CPU espera o mais antigo.
-    // Antes: rdpq_detach_wait (o quadro inteiro ate ali) e um novo attach, a cada vez que um deposito lotava.
-#ifdef CPS2RECOMP_N64
-    struct Checkpoint { rspq_syncpoint_t sp; uint32_t seg; };
-    Checkpoint g_checkpoints[8];
-#endif
+    // Reuso dos tiles dos depositos: um tile usado so em quadros anteriores pode ser trocado (o RDP ja terminou aqueles).
+    // Se um quadro sozinho usa mais tiles do que o deposito tem, a CPU espera o RDP terminar o que ja foi pedido e segue.
+    // (Antes havia "checkpoints", um SYNC_FULL no meio do quadro com comandos enfileirados logo atras, a cada 96 tiles
+    // novos: so aconteciam nas trocas de tela, e era nelas que o RDP travava no console.)
     uint32_t g_planePalVersion[3] = {}; // (muda quando alguma cor do cenario muda)
     uint16_t g_groupVersion[0xC0] = {};  // (muda quando alguma cor do grupo de 16 muda)
     // Mascaras por pixel do desenho, intercaladas: para cada grupo de 32 pixels de uma linha, a posse (c) e os 3 bits de
@@ -306,31 +297,12 @@ namespace {
     }
 
     void ListFlush();
-    void CheckpointTiles() {
-        g_fetchSinceCheckpoint = 0;
+    void ReclaimTiles() {
 #ifdef CPS2RECOMP_N64
-        if (g_checkpointCount == int(sizeof g_checkpoints / sizeof g_checkpoints[0])) return;
-        ListFlush(); // (os tiles da lista ate aqui entram no trecho que este checkpoint fecha)
-        rdpq_fence();
-        g_checkpoints[g_checkpointCount++] = {rspq_syncpoint_new(), g_frame};
-        rspq_flush();
-        g_frame++;
-#endif
-    }
-    // Os trechos ja lidos pelo RDP; com wait, espera o mais antigo se nenhum passou. Devolve se algum passou.
-    bool ReclaimTiles(bool wait) {
-#ifdef CPS2RECOMP_N64
-        bool any = false;
-        while (g_checkpointCount && (rspq_syncpoint_check(g_checkpoints[0].sp) || (wait && !any))) {
-            if (wait && !any) rspq_syncpoint_wait(g_checkpoints[0].sp);
-            g_doneSeg = g_checkpoints[0].seg;
-            for (int i = 1; i < g_checkpointCount; i++) g_checkpoints[i - 1] = g_checkpoints[i];
-            --g_checkpointCount;
-            any = true;
-        }
-        return any;
-#else
-        return false;
+        ListFlush(); // (os tiles da lista leem posicoes dos depositos: vao antes)
+        ddsom::AudioPoll();
+        rspq_wait();
+        g_doneSeg = g_frame++;
 #endif
     }
     __attribute__((noinline)) void TileDma(void *dst, uint32_t pi, uint32_t n) { dma_read(dst, pi, n); }
@@ -351,7 +323,6 @@ namespace {
         }
     }
     __attribute__((noinline)) const uint8_t *FetchMiss(Pool &pool, uint32_t at, bool later) {
-        if (++g_fetchSinceCheckpoint >= 96) CheckpointTiles(); // (antes de o menor deposito, de 128, lotar)
         for (int probe = 0; probe < pool.count; probe++) {
             unsigned s = pool.cursor + unsigned(probe); if (s >= unsigned(pool.count)) s -= unsigned(pool.count);
             if (pool.used[s] < g_frameStart || pool.used[s] <= g_doneSeg) {
@@ -372,12 +343,10 @@ namespace {
             }
         }
         g_stats->overflow++; // Capacity pressure: complete pending reads and recycle, never drop a tile.
-        if (!ReclaimTiles(false)) {
-            const uint32_t start = get_ticks_us();
-            if (!ReclaimTiles(true)) { CheckpointTiles(); ReclaimTiles(true); }
-            g_stats->cacheWaitUs += get_ticks_us() - start;
-            ++g_stats->cacheWaits;
-        }
+        const uint32_t start = get_ticks_us();
+        ReclaimTiles();
+        g_stats->cacheWaitUs += get_ticks_us() - start;
+        ++g_stats->cacheWaits;
         return later ? Fetch<true>(pool, at) : Fetch(pool, at);
     }
 
@@ -468,9 +437,6 @@ namespace {
         ++g_stats->cacheWaits;
         rdpq_attach(g_target, nullptr);
         g_frame++;ResetGpuState();
-#ifdef CPS2RECOMP_N64
-        g_checkpointCount = 0; // (o RDP terminou tudo: todos os trechos ate aqui estao livres)
-#endif
         g_doneSeg = g_frame - 1;
     }
     // A parte de CPU do Blit que nao gera comandos: as mascaras de prioridade dos cenarios (so com g_priorityMark)
@@ -821,6 +787,9 @@ struct N64Video {
         }
         for (auto &list : g_depthList) list = static_cast<uint32_t *>(memalign(16, kDepthCap * 16));
         g_copyList = static_cast<uint32_t *>(memalign(16, kCopyWords * 4));
+    }
+    static void ImageFree() { // (so na tela de erro)
+        for (auto &m : g_image) surface_free(&m.surf);
     }
     static uint32_t MapIndex(int which, uint32_t row, uint32_t column) {
         switch (which) {
@@ -1194,10 +1163,6 @@ struct N64Video {
         g_stats = &stats;
         g_frame++;
         g_frameStart = g_frame; // (os trechos de quadros anteriores ja foram desenhados: main.cpp so chega aqui com buffer livre)
-        g_fetchSinceCheckpoint = 0;
-#ifdef CPS2RECOMP_N64
-        g_checkpointCount = 0;
-#endif
         g_copyUsed = g_copySent = 0;
         g_listUsed = g_listStart = 0; // (o quadro anterior ja foi desenhado: main.cpp so chega aqui com um buffer livre)
         const uint32_t t0 = get_ticks_us();
@@ -1930,6 +1895,10 @@ void RdpVideoLayout() {
     pool("pool8", g_pool8); pool("pool16", g_pool16); pool("pool32", g_pool32);
     debugf("[LAYOUT] g_list %08lx %lu\n", (unsigned long)(uintptr_t)g_list, (unsigned long)(kListCap * 16));
     debugf("[LAYOUT] g_tlut %08lx %lu\n", (unsigned long)(uintptr_t)g_tlut, (unsigned long)(0xC00 * 2));
+}
+
+void RdpVideoReleaseImages() {
+    N64Video::ImageFree();
 }
 
 void RdpVideoSetRspTiles(bool on) {

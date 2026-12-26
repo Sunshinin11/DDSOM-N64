@@ -37,6 +37,7 @@
 #include "perf_n64.h"
 #include "rdp_video.h"
 
+#include <cstdarg>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -47,6 +48,26 @@ namespace cps2recomp {
 void RomCacheReport();
 void RomCacheInit(RomCache &c, uint32_t pi, uint32_t size, unsigned slots); // (rom_cache.cpp)
 void RegisterGame();                                       // (runtime/no_game.cpp)
+}
+
+// Trava do RSP ou do RDP: a tela de erro da libdragon precisa de 600 KB, que o jogo nao tem livres, e o que aparecia era
+// so "Out of memory". As imagens dos cenarios (1 MB) sao devolvidas antes, e a tela mostra o motivo de verdade.
+extern "C" {
+void __real___rsp_crash(const char *file, int line, const char *func, const char *msg, ...) __attribute__((noreturn));
+void __wrap___rsp_crash(const char *file, int line, const char *func, const char *msg, ...) __attribute__((noreturn));
+void __wrap___rsp_crash(const char *file, int line, const char *func, const char *msg, ...) {
+    static char text[128];
+    if (msg) {
+        va_list args;
+        va_start(args, msg);
+        vsnprintf(text, sizeof text, msg, args);
+        va_end(args);
+    }
+    static bool released = false;
+    if (!released) { released = true; RdpVideoReleaseImages(); }
+    if (msg) __real___rsp_crash(file, line, func, "%s", text);
+    __real___rsp_crash(file, line, func, nullptr);
+}
 }
 
 namespace {
