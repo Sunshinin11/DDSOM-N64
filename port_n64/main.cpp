@@ -45,7 +45,7 @@ using namespace cps2recomp;
 
 namespace cps2recomp {
 void RomCacheReport();
-void RomCacheInit(RomCache &c, uint32_t pi, uint32_t size, unsigned slots = RomCache::kSlots); // (rom_cache.cpp)
+void RomCacheInit(RomCache &c, uint32_t pi, uint32_t size, unsigned slots); // (rom_cache.cpp)
 void RegisterGame();                                       // (runtime/no_game.cpp)
 }
 
@@ -152,10 +152,12 @@ namespace {
         }
     }
 #endif
+    volatile bool g_rdpBusy = false; // (o RDP ainda desenha o quadro anterior)
     volatile uint32_t g_gpuStart = 0, g_gpuTicks = 0, g_gpuFrames = 0;
     void FrameDone(void *fb) {
         g_gpuTicks += TICKS_READ() - g_gpuStart;
         g_gpuFrames++;
+        g_rdpBusy = false;
         display_show(static_cast<surface_t *>(fb));
     }
 } // namespace
@@ -199,7 +201,7 @@ int main() {
     res.interlaced = INTERLACE_OFF;
     res.aspect_ratio = 4.0f / 3.0f;
     res.overscan_margin = 0;
-    display_init(res, DEPTH_16_BPP, 2, GAMMA_NONE, FILTERS_RESAMPLE);
+    display_init(res, DEPTH_16_BPP, 3, GAMMA_NONE, FILTERS_RESAMPLE);
     rdpq_init();
     if constexpr (DDSOM_PROFILE == 9) rdpq_debug_start();
     joypad_init();
@@ -211,9 +213,8 @@ int main() {
     static std::vector<uint8_t> empty = Load("empty.bin");
     assertf(program.pi && opcodes.pi && gfx.pi && empty.size() >= (gfx.size + 255) / 256,
             "Missing or truncated cartridge resources");
-    RomCacheInit(g_romData, program.pi, program.size);
-    // (128 paginas = 64 KB: com 32 o cache de opcodes buscava ~8 paginas por quadro no cartucho em combate, ~1,2 ms
-    // de espera de DMA por quadro; a RAM veio do deposito de tiles 16x16, que quase nao errava com 1024)
+    // (paginas de 512 bytes: 256 KB para os dados do programa e 64 KB para o que o codigo le relativo ao PC)
+    RomCacheInit(g_romData, program.pi, program.size, 512);
     RomCacheInit(g_romOpcodes, opcodes.pi, opcodes.size, 128);
     RdpVideoInit(gfx.pi, gfx.size, empty.data());
 
@@ -230,7 +231,7 @@ int main() {
         auto at = [](const char *n, const void *p, size_t sz) { debugf("[LAYOUT] %s %08lx %lu\n", n, (unsigned long)(uintptr_t)p, (unsigned long)sz); };
         at("board", board, sizeof *board); at("board.cpu", &board->cpu, sizeof board->cpu); at("board.ram", board->ram, sizeof board->ram);
         at("board.videoRam", board->videoRam, sizeof board->videoRam); at("board.objectRam", board->objectRam, sizeof board->objectRam);
-        at("romData.data", cps2recomp::g_romData.data, 65536); at("romOpcodes.data", cps2recomp::g_romOpcodes.data, 65536);
+        at("romData.data", cps2recomp::g_romData.data, 262144); at("romOpcodes.data", cps2recomp::g_romOpcodes.data, 65536);
         at("romSamples.data", cps2recomp::g_romSamples.data, 65536);
         at("hotArena", cps2recomp::HotArena(), cps2recomp::kHotArenaBytes);
         int local; at("stack", &local, 4);
@@ -243,38 +244,30 @@ int main() {
     board->Reset();
     board->optimizePolling=DDSOM_PROFILE==0||DDSOM_PROFILE>=6;
 #ifdef DDSOM_BOARD_SNAP
-    // (medicao: comeca de um retrato da placa tirado de um savestate do ares-64 na mesma versao do port, em rom:/board_snap.bin,
-    //  copiado durante o desenho de um quadro; mesma estrutura NativeBoard, entao os campos sao copiados pelo offsetof deste
-    //  build. So o estado do jogo: ponteiros, caches e o motor de som ficam como o Reset os deixou)
+    // (medicao: comeca de um retrato do estado do jogo feito pelo simulador do PC, tools/pc, e repete os botoes gravados
+    //  com ele. rom:/board_snap.bin: campos em sequencia, big-endian; o arquivo e trocado dentro da ROM sem recompilar)
+    static std::vector<uint16_t> snapPads;
     {
         FILE *f = fopen("rom:/board_snap.bin", "rb");
         assertf(f, "board_snap.bin ausente");
-        // (lido campo a campo direto do arquivo: o heap nao tem 300 KB livres)
-        NativeBoard &b = *board;
-        auto rd = [&](void *dst, size_t off, size_t n) { fseek(f, long(off), SEEK_SET); assertf(fread(dst, 1, n, f) == n, "board_snap.bin curto"); };
-#define SNAP(field) rd(&b.field, offsetof(NativeBoard, field), sizeof b.field)
-        SNAP(ram); SNAP(videoRam); SNAP(objectRam); SNAP(extraRam); SNAP(soundRam); SNAP(cpsA); SNAP(cpsB); SNAP(objectRegs);
-        SNAP(objectBank); SNAP(objects); SNAP(lastObject); SNAP(priorityControl); SNAP(palette);
-        SNAP(schedulerPassSeen); SNAP(schedulerWorked); SNAP(passRun); SNAP(passState); SNAP(passWrites); SNAP(passHashNow);
-        rd(b.eeprom.words, offsetof(NativeBoard, eeprom) + offsetof(Eeprom, words), sizeof b.eeprom.words);
-#undef SNAP
-        b.paletteChanged = true; b.palettePagesChanged = 0x3F;
-        b.pollValid = false;
-        alignas(16) static uint8_t cpuRaw[sizeof(M68K)];
-        rd(cpuRaw, offsetof(NativeBoard, cpu), sizeof cpuRaw);
+        NativeBoard &b = *board; M68K &c = b.cpu;
+        auto rd = [&](void *dst, size_t n) { assertf(fread(dst, 1, n, f) == n, "board_snap.bin curto"); };
+        uint32_t head[2]; rd(head, 8);
+        if (head[0] == 0x534E5031u) {
+            rd(b.ram, sizeof b.ram); rd(b.videoRam, sizeof b.videoRam); rd(b.objectRam, sizeof b.objectRam); rd(b.extraRam, sizeof b.extraRam);
+            rd(b.soundRam, sizeof b.soundRam); rd(b.cpsA, 64); rd(b.cpsB, 64); rd(b.objectRegs, 12); rd(b.objects, sizeof b.objects); rd(b.palette, sizeof b.palette);
+            rd(b.eeprom.words, 128);
+            uint32_t w[8 + 8 + 12]; rd(w, sizeof w);
+            for (int i = 0; i < 8; i++) { c.d[i] = w[i]; c.a[i] = w[8 + i]; }
+            c.otherSP = w[16]; c.pc = w[17]; const uint32_t fl = w[18];
+            c.flagC = fl & 1; c.flagV = fl & 2; c.flagZ = fl & 4; c.flagN = fl & 8; c.flagX = fl & 16; c.supervisor = fl & 32; c.trace = fl & 64; c.stopped = fl & 128;
+            c.interruptMask = w[19]; c.SetInterruptLevel(w[20]); c.writeHash = w[21]; b.objectBank = w[22]; b.lastObject = int(w[23]);
+            b.priorityControl = w[24]; b.schedulerPassSeen = w[25] & 1; b.schedulerWorked = w[25] & 2;
+            c.objWrite = b.objectRam[b.objectBank ^ 1]; b.paletteChanged = true; b.palettePagesChanged = 0x3F; b.pollValid = false; b.passRun = 0;
+            snapPads.resize(head[1]); if (head[1]) rd(snapPads.data(), head[1] * 2);
+        }
         fclose(f);
-        const auto &s = *reinterpret_cast<const NativeBoard *>(cpuRaw - offsetof(NativeBoard, cpu));
-        M68K &c = b.cpu; const M68K &o = s.cpu;
-        memcpy(c.d, o.d, sizeof c.d); memcpy(c.a, o.a, sizeof c.a);
-        c.otherSP = o.otherSP; c.writeHash = o.writeHash; c.pc = o.pc;
-        c.flagC = o.flagC; c.flagV = o.flagV; c.flagZ = o.flagZ; c.flagN = o.flagN; c.flagX = o.flagX;
-        c.supervisor = o.supervisor; c.trace = o.trace; c.interruptMask = o.interruptMask; c.stopped = o.stopped;
-        c.cycles = o.cycles; c.budget = o.budget;
-        c.waitCycles = o.waitCycles; c.waitResume = o.waitResume; c.waitStack = o.waitStack; c.waitClears = o.waitClears; c.waitArmed = o.waitArmed;
-        c.SetInterruptLevel(o.InterruptLevel());
-        c.objWrite = b.objectRam[b.objectBank ^ 1];
-        debugf("[SNAP] placa carregada: pc=%06lx ciclos=%llu\n", (unsigned long)c.pc, (unsigned long long)c.cycles);
-        { heap_stats_t hs; sys_get_heap_stats(&hs); debugf("[SNAP] heap livre=%d usado=%d total=%d\n", hs.free, hs.used, hs.total); }
+        debugf("[SNAP] pc=%06lx botoes=%u\n", (unsigned long)c.pc, unsigned(snapPads.size()));
     }
 #endif
     Status("rodando");
@@ -303,12 +296,6 @@ int main() {
 
     for (;;) {
         joypad_poll();
-        { // L: liga/desliga o salto de desenho (comparar fluidez da imagem com a velocidade do jogo)
-            static bool lastL = false;
-            const bool l = joypad_get_buttons(JOYPAD_PORT_1).l;
-            if (l && !lastL) skipDrawEnabled = !skipDrawEnabled;
-            lastL = l;
-        }
 #if DDSOM_HUD
         { // R esconde os sprites, C-cima esconde os cenarios: mede o custo de cada parte no console
             static bool lastR = false, lastCu = false, lastCl = false, hideSprites = false, hidePlanes = false, rspTiles = true;
@@ -333,13 +320,15 @@ int main() {
                                ((frames % 20) < 5 ? kPadB1 : 0);
                 }
             }
+#ifdef DDSOM_BOARD_SNAP
+            if (frames < snapPads.size()) { board->players[p] = p ? 0 : snapPads[frames]; if (board->ram[0x8641]) board->ram[0x8641] = 0x70; continue; }
+#endif
             board->players[p] = DDSOM_BENCH_FRAMES ? benchPad : Pad(joypad_get_buttons(port), joypad_get_inputs(port));
         }
 
         RdpVideoSetTest(tlutMap,tmemCache);
         if(!DDSOM_BENCH_FRAMES){static uint16_t last=0;if(board->players[0]!=last){last=board->players[0];debugf("[DDSOM_INPUT] p1=%04x\n",unsigned(last));}}
         while(int32_t(get_ticks_us()-nextLogic)<0)ddsom::AudioPoll();
-        const uint32_t iterStart = get_ticks_us();
         {
             uint64_t audioBefore=ddsom::AudioTimeTicks();
             uint32_t t0=get_ticks_us();board->RunFrame();uint32_t dt=get_ticks_us()-t0;
@@ -369,18 +358,22 @@ int main() {
         // Atrasado em relacao ao relogio de 60 Hz da placa: este quadro nao e desenhado (a logica ja rodou, nada se perde).
         // Nunca dois quadros seguidos sem desenho: a imagem fica em pelo menos 30 quadros por segundo.
         static bool lastDrawSkipped = false;
-        static uint32_t lastIterUs = 0;
         bool forceDraw = false;
+#ifdef DDSOM_BOARD_SNAP
+        forceDraw = frames + 4 > snapPads.size();
+#endif
 #ifdef DDSOM_FB_DUMP
         { static const uint32_t kShots[] = {DDSOM_FB_DUMP}; for (uint32_t shot : kShots) if (frames == shot) forceDraw = true; }
 #endif
-        const bool skipDraw = !forceDraw && skipDrawEnabled && !lastDrawSkipped && (int32_t(now-nextLogic)>0 || lastIterUs>logicPeriod);
+        const bool skipDraw = !forceDraw && skipDrawEnabled && !lastDrawSkipped && int32_t(now-nextLogic)>0;
         lastDrawSkipped = skipDraw;
         uint32_t iterAcquireUs = 0;
         if(skipDraw){skipped++;}
         else{
         uint32_t acquire=get_ticks_us();
-        // Buffer livre = o quadro anterior ja foi para a tela (logo o RDP dele terminou). Enquanto espera, o som anda.
+        // Tres imagens: ha uma livre sem esperar a troca da tela. Mas as listas, as cores e os tiles sao um conjunto so, que
+        // o RDP le: o desenho anterior tem de ter terminado. Enquanto espera, o som anda.
+        while (g_rdpBusy) ddsom::AudioPoll();
         surface_t *fb;
         while ((fb = display_try_get()) == nullptr) ddsom::AudioPoll();
         iterAcquireUs=get_ticks_us()-acquire;
@@ -409,9 +402,16 @@ int main() {
         const uint32_t nestedSceneCost = audioInScene + st.cacheWaitUs;
         if (st.sceneUs > nestedSceneCost) pureScene += st.sceneUs - nestedSceneCost;
         if(st.sceneUs>maxScene)maxScene=st.sceneUs;
+#ifdef DDSOM_BOARD_SNAP
+        if (st.sceneUs > 9000) debugf("[LENTO] f=%lu cena=%lu fundo=%lu fila=%lu sprites=%lu espera=%lu(%u) leituras=%lu/%lu us som=%lu\n", (unsigned long)frames, (unsigned long)st.sceneUs, (unsigned long)st.backgroundUs, (unsigned long)st.queueUs, (unsigned long)st.spriteUs, (unsigned long)st.cacheWaitUs, (unsigned)st.cacheWaits, (unsigned long)st.misses, (unsigned long)st.uploadUs, (unsigned long)audioInScene);
+#endif
         ddsom::AudioPoll();
+        g_rdpBusy = true;
         rdpq_detach_cb(FrameDone, fb);   // sem esperar: a tela recebe o quadro quando o RDP terminar
         rspq_flush();
+#ifdef DDSOM_SNAP_STOP // (medicao: para no ultimo quadro gravado, para comparar a imagem com a do simulador do PC)
+        if (frames + 1 == snapPads.size()) { rspq_wait(); debugf("[PAROU] quadro=%lu imagem=%08lx passo=%u\n", (unsigned long)frames, (unsigned long)PhysicalAddr(fb->buffer), (unsigned)fb->stride); for (;;) wait_ms(100); }
+#endif
 #ifdef DDSOM_FB_DUMP
         // (medicao: a imagem de alguns quadros no log, para comparar dois builds pixel a pixel; tools/fb2png.py)
         {
@@ -440,7 +440,7 @@ int main() {
         backgroundUs += st.backgroundUs;
         phPrep += st.ownPrepUs; phTouch += st.ownTouchUs; phBlitCache += st.cachedBlitUs; phPlaneTiles += st.tiles;
         phQueue += st.queueUs; phOwner += st.ownerUs; phSprite += st.spriteUs; phQueued += st.queued; phResolved += st.resolved; phDrawn++;
-        if ((frames & 63) == 0) { // (percorre o heap inteiro: so de vez em quando, e uma estatistica)
+        if (DDSOM_LOG && (frames & 63) == 0) { // (percorre o heap inteiro: so de vez em quando, e uma estatistica)
             heap_stats_t heap;
             sys_get_heap_stats(&heap);
             if (unsigned(heap.free) < minHeap) minHeap = heap.free;
@@ -451,9 +451,9 @@ int main() {
         }
         uint32_t saveBegin=get_ticks_us();if(ddsom::g_options.save)ddsom::SavePoll(*board);sumSave+=get_ticks_us()-saveBegin;
 
-        uint32_t after=get_ticks_us();const uint32_t iterWallUs=after-iterStart;lastIterUs=iterWallUs>iterAcquireUs?iterWallUs-iterAcquireUs:0;if(int32_t(after-nextLogic)>int32_t(logicPeriod)){resyncUs+=after-nextLogic;nextLogic=after-logicPeriod/2;overruns++;}
+        uint32_t after=get_ticks_us();if(int32_t(after-nextLogic)>int32_t(logicPeriod)){resyncUs+=after-nextLogic;nextLogic=after-logicPeriod/2;overruns++;}
         frames++;
-        if (++winFrames == 60) {
+        if ((DDSOM_LOG || DDSOM_HUD) && ++winFrames == 60) { // (so nas ROMs de medicao)
             const uint32_t now = get_ticks_us();
             const uint32_t fps100 = static_cast<uint32_t>(6000000000ull / (now - winStart ? now - winStart : 1));
             fprintf(stderr, "[DD_SOM_PERF] tlut_map=%d tmem_cache=%d ", tlutMap ? 1 : 0, tmemCache ? 1 : 0);
@@ -467,7 +467,7 @@ int main() {
             { // painel: FPS na tela, L logica, S montagem da cena (CPU), W espera do buffer, G RDP (do inicio ao fim do desenho)
                 const uint32_t gf = g_gpuFrames ? g_gpuFrames : 1;
                 const uint32_t g10 = uint32_t(uint64_t(g_gpuTicks) * 10000ull / TICKS_PER_SECOND / gf);
-                g_gpuTicks = 0; g_gpuFrames = 0;
+                debugf("[DDSOM_GPU] rdp_us=%lu quadros=%lu\n",(unsigned long)(g10*100),(unsigned long)gf); g_gpuTicks = 0; g_gpuFrames = 0;
                 const uint32_t pf = presented ? presented : 1;
                 auto ms10 = [](uint64_t us, uint32_t n) { return uint32_t(us / n / 100); };
                 const uint32_t l10 = ms10(sumLogic, 60), s10 = ms10(sumScene, pf), w10 = ms10(sumWait, pf);
@@ -477,10 +477,10 @@ int main() {
                          (unsigned long)(w10 / 10), (unsigned long)(w10 % 10), (unsigned long)(g10 / 10), (unsigned long)(g10 % 10),
                          skipDrawEnabled ? " *" : "");
             }
-            debugf("[DDSOM_AUDIT] logic_frames=%lu skipped=%lu max_logic_us=%lu max_scene_us=%lu max_debt_us=%lu audio_us=%lu acquire_us=%lu save_us=%lu sound_overflow=%u rom_reads=%lu rom_misses=%lu dispatch_misses=%lu\n",
+            debugf("[DDSOM_AUDIT] logic_frames=%lu skipped=%lu max_logic_us=%lu max_scene_us=%lu max_debt_us=%lu audio_us=%lu acquire_us=%lu save_us=%lu sound_overflow=%u rom_misses=%lu dispatch_misses=%lu\n",
                 (unsigned long)logicFrames,(unsigned long)skipped,(unsigned long)maxLogic,(unsigned long)maxScene,(unsigned long)maxDebt,
                 (unsigned long)(sumAudio/60),(unsigned long)(sumAcquire/60),(unsigned long)(sumSave/60),board->soundOverflows,
-                (unsigned long)g_romData.reads,(unsigned long)g_romData.misses,(unsigned long)g_perf.dispatchMiss68);
+                (unsigned long)g_romData.misses,(unsigned long)g_perf.dispatchMiss68);
             debugf("[DDSOM_CLOCK] logic_fps100=%lu tick_us=%lu present_fps100=%lu\n",(unsigned long)(uint64_t(winLogic)*100000000/(now-winStart?now-winStart:1)),(unsigned long)(winLogic?sumLogic/winLogic:0),(unsigned long)(uint64_t(presented)*100000000/(now-winStart?now-winStart:1)));presented=0;
             winLogic=0;
             debugf("[DDSOM_STATE] pc=%06lx sound_pending=%u\n",(unsigned long)board->cpu.pc,board->soundWrite - board->soundRead);

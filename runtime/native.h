@@ -15,6 +15,8 @@
 #include "lift.h"
 
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 
 namespace cps2recomp {
@@ -62,6 +64,10 @@ namespace native {
 #endif
     // escritas na RAM de video por bloco de 256 bytes (bits: quem ainda nao viu; NativeBoard::Reset marca tudo)
 
+
+#ifdef CPS2RECOMP_N64
+    extern uint8_t g_workRam[0x10000]; // (FF0000-FFFFFF: port_n64/board.cpp)
+#endif
 
     constexpr unsigned kMaxDepth = 64;
 #ifdef DDSOM_NATIVE_TIME
@@ -369,25 +375,25 @@ namespace native {
 #define DDSOM_ACCESS __attribute__((noinline)) inline
 #endif
     DDSOM_ACCESS uint32_t FastR8(M68K &c, uint32_t a) {
-        if (__builtin_expect((a & 0xFFFFFF) >= 0xFF0000, 1)) return c.ram[a & 0xFFFF];
+        if (__builtin_expect(((a >> 16) & 0xFF) == 0xFF, 1)) return c.ram[a & 0xFFFF];
         return SlowR8(c, a);
     }
     DDSOM_ACCESS uint32_t FastR16(M68K &c, uint32_t a) {
-        if (__builtin_expect((a & 0xFFFFFF) >= 0xFF0000, 1)) {
+        if (__builtin_expect(((a >> 16) & 0xFF) == 0xFF, 1)) {
             typedef uint16_t Alias __attribute__((may_alias));
             return *reinterpret_cast<const Alias *>(&c.ram[a & 0xFFFE]);
         }
         return SlowR16(c, a);
     }
     DDSOM_ACCESS uint32_t FastR32(M68K &c, uint32_t a) {
-        if (__builtin_expect((a & 0xFFFFFF) >= 0xFF0000 && (a & 0xFFFE) <= 0xFFFC, 1)) {
+        if (__builtin_expect(((a >> 16) & 0xFF) == 0xFF && (a & 0xFFFE) <= 0xFFFC, 1)) {
             typedef uint32_t Alias32 __attribute__((may_alias, aligned(2)));
             return *reinterpret_cast<const Alias32 *>(&c.ram[a & 0xFFFE]);
         }
         return SlowR32(c, a);
     }
     DDSOM_ACCESS void FastW8(M68K &c, uint32_t a, uint32_t v) {
-        if (__builtin_expect((a & 0xFFFFFF) >= 0xFF0000, 1)) {
+        if (__builtin_expect(((a >> 16) & 0xFF) == 0xFF, 1)) {
             WRITE_HASH(c, a & 0xFFFFFF, v);
             c.ram[a & 0xFFFF] = static_cast<uint8_t>(v);
             return;
@@ -395,7 +401,7 @@ namespace native {
         SlowW8(c, a, v);
     }
     DDSOM_ACCESS void FastW16(M68K &c, uint32_t a, uint32_t v) {
-        if (__builtin_expect((a & 0xFFFFFF) >= 0xFF0000, 1)) {
+        if (__builtin_expect(((a >> 16) & 0xFF) == 0xFF, 1)) {
             WRITE_HASH(c, a & 0xFFFFFE, v);
             typedef uint16_t Alias __attribute__((may_alias));
             *reinterpret_cast<Alias *>(&c.ram[a & 0xFFFE]) = static_cast<uint16_t>(v);
@@ -404,7 +410,7 @@ namespace native {
         SlowW16(c, a, v);
     }
     DDSOM_ACCESS void FastW32(M68K &c, uint32_t a, uint32_t v) {
-        if (__builtin_expect((a & 0xFFFFFF) >= 0xFF0000 && (a & 0xFFFE) <= 0xFFFC, 1)) {
+        if (__builtin_expect(((a >> 16) & 0xFF) == 0xFF && (a & 0xFFFE) <= 0xFFFC, 1)) {
             WRITE_HASH(c, a & 0xFFFFFE, v);
             typedef uint32_t Alias32 __attribute__((may_alias, aligned(2)));
             *reinterpret_cast<Alias32 *>(&c.ram[a & 0xFFFE]) = v;
@@ -414,20 +420,46 @@ namespace native {
     }
     DDSOM_ACCESS uint32_t FastP32(M68K &c, uint32_t a) {
         a &= 0xFFFFFE;
-        if (__builtin_expect((a >> RomCache::kPageBits) == g_romOpcodes.lastPage &&
-                             (a & (RomCache::kPage - 1)) <= RomCache::kPage - 4, 1)) {
+        const uint8_t *page = a < c.romSize ? g_romOpcodes.map[a >> RomCache::kPageBits] : nullptr;
+        if (__builtin_expect(page && (a & (RomCache::kPage - 1)) <= RomCache::kPage - 4, 1)) {
             typedef uint32_t Alias32 __attribute__((may_alias, aligned(2)));
-            return *reinterpret_cast<const Alias32 *>(g_romOpcodes.lastBase + (a & (RomCache::kPage - 1)));
+            return *reinterpret_cast<const Alias32 *>(page + (a & (RomCache::kPage - 1)));
         }
         return SlowP32(c, a);
     }
+    // Endereco conhecido na compilacao (o que o jogo le e escreve por a5, que nunca muda: recomp.py --base-register) e
+    // dentro da RAM de trabalho: a RAM fica num lugar fixo (port_n64/board.cpp), entao o acesso e uma instrucao
+    __attribute__((always_inline)) static inline uint32_t RamR8(uint32_t a) { return g_workRam[a & 0xFFFF]; }
+    __attribute__((always_inline)) static inline uint32_t RamR16(uint32_t a) {
+        typedef uint16_t Alias __attribute__((may_alias));
+        return *reinterpret_cast<const Alias *>(&g_workRam[a & 0xFFFE]);
+    }
+    __attribute__((always_inline)) static inline uint32_t RamR32(uint32_t a) {
+        typedef uint32_t Alias __attribute__((may_alias, aligned(2)));
+        return *reinterpret_cast<const Alias *>(&g_workRam[a & 0xFFFE]);
+    }
+    __attribute__((always_inline)) static inline void RamW8(M68K &c, uint32_t a, uint32_t v) {
+        WRITE_HASH(c, a & 0xFFFFFF, v);
+        g_workRam[a & 0xFFFF] = static_cast<uint8_t>(v);
+    }
+    __attribute__((always_inline)) static inline void RamW16(M68K &c, uint32_t a, uint32_t v) {
+        WRITE_HASH(c, a & 0xFFFFFE, v);
+        typedef uint16_t Alias __attribute__((may_alias));
+        *reinterpret_cast<Alias *>(&g_workRam[a & 0xFFFE]) = static_cast<uint16_t>(v);
+    }
+    __attribute__((always_inline)) static inline void RamW32(M68K &c, uint32_t a, uint32_t v) {
+        WRITE_HASH(c, a & 0xFFFFFE, v);
+        typedef uint32_t Alias __attribute__((may_alias, aligned(2)));
+        *reinterpret_cast<Alias *>(&g_workRam[a & 0xFFFE]) = v;
+    }
+#define KNOWN_RAM(a, bytes) (__builtin_constant_p(a) && ((a) & 0xFFFFFF) >= 0xFF0000 && ((a) & 0xFFFF) <= 0x10000 - (bytes))
 #ifndef DDSOM_NO_ACCESS_MACROS // (arquivos com funcoes proprias desses nomes, como rdp_video.cpp, pedem para ficar de fora)
-#define R8(c, a) FastR8(c, a)
-#define R16(c, a) FastR16(c, a)
-#define R32(c, a) FastR32(c, a)
-#define W8(c, a, v) FastW8(c, a, v)
-#define W16(c, a, v) FastW16(c, a, v)
-#define W32(c, a, v) FastW32(c, a, v)
+#define R8(c, a) (KNOWN_RAM(a, 1) ? RamR8(a) : FastR8(c, a))
+#define R16(c, a) (KNOWN_RAM(a, 2) ? RamR16(a) : FastR16(c, a))
+#define R32(c, a) (KNOWN_RAM(a, 4) ? RamR32(a) : FastR32(c, a))
+#define W8(c, a, v) (KNOWN_RAM(a, 1) ? RamW8(c, a, v) : FastW8(c, a, v))
+#define W16(c, a, v) (KNOWN_RAM(a, 2) ? RamW16(c, a, v) : FastW16(c, a, v))
+#define W32(c, a, v) (KNOWN_RAM(a, 4) ? RamW32(c, a, v) : FastW32(c, a, v))
 #define P32(c, a) FastP32(c, a)
 #endif
 #endif
@@ -452,6 +484,26 @@ namespace native {
 } // namespace cps2recomp
 
 // --- how a routine's control flow is written ---
+
+// The base register (recomp.py --base-register) and the 68000's stack: on the N64 taken for what they always are; the host
+// build checks it at every use
+#ifdef CPS2RECOMP_N64
+#define BASE_A5(c, value) (value)
+#define PUSH32(c, a, v) RamW32(c, a, v)
+#define POP32(c, a) RamR32(a)
+#else
+inline uint32_t CheckedBase(uint32_t held, uint32_t value) {
+    if (held != value) { fprintf(stderr, "a5 is %06X, not %06X\n", held, value); abort(); }
+    return value;
+}
+inline uint32_t CheckedStack(uint32_t a) {
+    if (((a >> 16) & 0xFF) != 0xFF || (a & 0xFFFF) > 0xFFFC || (a & 1)) { fprintf(stderr, "stack at %06X\n", a); abort(); }
+    return a;
+}
+#define BASE_A5(c, value) CheckedBase((c).a[5], value)
+#define PUSH32(c, a, v) W32(c, CheckedStack(a), v)
+#define POP32(c, a) R32(c, CheckedStack(a))
+#endif
 
 #ifdef DDSOM_NATIVE_TIME
 // (no 68000 time: c.cycles counts blocks run, and c.budget is only the watchdog of a run that never goes idle)

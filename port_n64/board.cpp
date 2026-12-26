@@ -9,6 +9,9 @@
 #include <cstring>
 
 namespace cps2recomp {
+#ifdef CPS2RECOMP_N64
+namespace native { alignas(16) uint8_t g_workRam[0x10000]; }
+#endif
 #if defined(CPS2RECOMP_N64) && defined(DDSOM_TASK_DUMP)
 bool g_ddsomTaskDump = false; // (main.cpp liga nos quadros da janela de medicao)
 #endif
@@ -80,9 +83,10 @@ namespace {
     bool RepeatsItself(M68K &c, NativeBoard &b) {
 #ifdef DDSOM_NATIVE_TIME
         uint32_t state[18];memcpy(state,c.d,32);memcpy(state+8,c.a,32);state[16]=c.otherSP;state[17]=c.SR();
-        const uint32_t wrote=c.writeHash-b.passHashNow; // (what the pass before this one wrote)
+        // (what the pass before this one wrote: the hash starts again at every pass, or two equal passes would never match)
+        const uint32_t wrote=c.writeHash;c.writeHash=0;
         const bool same=b.passRun>=2&&wrote==b.passWrites&&!memcmp(state,b.passState,sizeof state);
-        b.passRun++;b.passWrites=wrote;b.passHashNow=c.writeHash;memcpy(b.passState,state,sizeof state);
+        b.passRun++;b.passWrites=wrote;memcpy(b.passState,state,sizeof state);
         return same;
 #else
         (void)c;(void)b;return false;
@@ -112,6 +116,15 @@ namespace {
         SkipRepeatedPoll(c,b);
         if (b.schedulerPassSeen && !b.schedulerWorked) {
             c.cycles = c.budget; // (o resto do tempo do frame: o jogo so esperaria)
+            c.pc = 0x000932;
+            return true;
+        }
+        // Nas cenas de abertura e nas conversas, segurar o ataque adianta o jogo: enquanto o botao esta apertado cada passada
+        // vale um quadro, e a placa dava ~8 por quadro. Aqui, no maximo kFastPasses (as duas portas ligadas sao as que a
+        // tarefa EE080 confere), para o quadro continuar cabendo no tempo
+        constexpr unsigned kFastPasses = 4;
+        if (b.optimizePolling && b.passRun > kFastPasses && b.ram[0x8030] && b.ram[0x8033]) {
+            c.cycles = c.budget;
             c.pc = 0x000932;
             return true;
         }

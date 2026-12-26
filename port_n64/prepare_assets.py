@@ -188,12 +188,17 @@ def main():
         "--data", str(work / "program.bin.data"),
         "--guess", str(work / "guesses.txt"),
         "--cold-out", str(work / "cold"),
-        "--cold-group", "1000",  # (~50 KB de MIPS por grupo; a vaga tem 80 KB e o build confere)
+        # As que ficam na RAM: as que o jogo usa em qualquer fase, vistas pelo simulador do PC (tools/pc), as mais
+        # executadas primeiro. O resto vai em grupos de ate ~32 KB de MIPS (o tamanho da vaga; o build confere)
+        "--resident", str(root / "port_n64" / "resident.txt"),
+        "--cold-group", "420",
         # Nas rotinas mais quentes (perfil do ares-64), os 6 registradores do 68000 mais usados ficam em registradores do
         # MIPS durante a rotina; mais que 6 iam para a pilha e deixavam a logica mais lenta (medido)
         "--promote-regs", "--promote-only", str(root / "port_n64" / "promote_regs.txt"), "--promote-max", "6",
         # e o contador de blocos tambem em registrador nessas rotinas (mesmos valores, sem ir a memoria a cada bloco)
         "--cache-counter",
+        # a5 aponta para FF8000 o jogo inteiro: os acessos por ele viram acessos a um endereco fixo
+        "--base-register", "a5=FF8000",
     ], cwd=root)
 
     print("Asset preparation complete.")

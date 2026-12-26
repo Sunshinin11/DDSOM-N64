@@ -24,7 +24,7 @@ namespace {
     };
     Slot g_slot[kSlots];
     uint32_t g_tick = 0;
-    pi_addr_t g_index = 0; // cold/index.bin na ROM: (endereco << 8) | grupo de cada bloco frio, em ordem
+    pi_addr_t g_index = 0; // cold/index.bin na ROM: enderecos dos blocos frios em ordem (u32) e depois os grupos (u16)
     uint32_t g_indexCount = 0;
     uint32_t g_loads = 0;
 
@@ -35,16 +35,30 @@ namespace {
         return (io_read(at - 2) << 16) | (io_read(at + 2) >> 16);
     }
 
+    // Corrige o grupo, ligado em base, para o endereco dst (os tipos em tools/cold_reloc.py)
+    void Relocate(uint8_t *dst, uint32_t base, const uint32_t *r, uint32_t words) {
+        const uint32_t to = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst)), delta = to - base;
+        for (const uint32_t *end = r + words; r < end; ++r) {
+            uint32_t &w = *reinterpret_cast<uint32_t *>(dst + (*r & 0x3FFFFFFF));
+            switch (*r >> 30) {
+            case 0: w += delta; break;
+            case 1: w = (w & 0xFC000000) | ((w + (delta >> 2)) & 0x03FFFFFF); break;
+            case 2: w = (w & 0xFFFF0000) | ((w + delta) & 0xFFFF); break;
+            default: ++r; w = (w & 0xFFFF0000) | ((to + *r + 0x8000) >> 16); break;
+            }
+        }
+    }
+
     int GroupOf(uint32_t pc) {
         uint32_t lo = 0, hi = g_indexCount;
         while (lo < hi) {
             const uint32_t mid = (lo + hi) / 2;
             const uint32_t v = IndexAt(mid);
-            if ((v >> 8) < pc) lo = mid + 1; else hi = mid;
+            if (v < pc) lo = mid + 1; else hi = mid;
         }
-        if (lo < g_indexCount) {
-            const uint32_t v = IndexAt(lo);
-            if ((v >> 8) == pc) return static_cast<int>(v & 0xFF);
+        if (lo < g_indexCount && IndexAt(lo) == pc) {
+            const pi_addr_t at = g_index + g_indexCount * 4 + lo * 2;
+            return static_cast<int>(at & 2 ? io_read(at - 2) & 0xFFFF : io_read(at) >> 16);
         }
         return -1;
     }
@@ -65,7 +79,7 @@ void Init() {
             "DDSOM: area do codigo frio fora do lugar (%p, esperado %08lX): o Expansion Pak esta instalado?", arena,
             static_cast<unsigned long>(kArena));
     g_index = dfs_rom_addr("cold/index.bin");
-    g_indexCount = g_index ? static_cast<uint32_t>(dfs_rom_size("cold/index.bin")) / 4 : 0;
+    g_indexCount = g_index ? static_cast<uint32_t>(dfs_rom_size("cold/index.bin")) / 6 : 0;
     debugf("[DDSOM_COLD] arena=%08lX slots=%lu x %lu bytes, %lu cold blocks in the ROM\n",
            static_cast<unsigned long>(kArena), static_cast<unsigned long>(kSlots), static_cast<unsigned long>(kSlotBytes),
            static_cast<unsigned long>(g_indexCount));
@@ -95,26 +109,37 @@ NativeFn Enter(uint32_t pc) {
         if (victim < 0 || g_slot[s].group < 0 || (g_slot[victim].group >= 0 && g_slot[s].used < g_slot[victim].used))
             victim = static_cast<int>(s);
     }
-    assertf(victim >= 0, "DDSOM: codigo frio pc=%06lX (grupo %d) sem vaga livre: as duas vagas tem codigo rodando",
+    assertf(victim >= 0, "DDSOM: codigo frio pc=%06lX (grupo %d) sem vaga livre",
             static_cast<unsigned long>(pc), group);
     char name[32];
-    snprintf(name, sizeof name, "cold/g%02d_%d.bin", group, victim);
+    snprintf(name, sizeof name, "cold/g%03d.bin", group);
     const pi_addr_t rom = dfs_rom_addr(name);
     const uint32_t size = rom ? static_cast<uint32_t>(dfs_rom_size(name)) : 0;
-    assertf(rom && size && size <= kSlotBytes, "DDSOM: grupo de codigo frio %s ausente ou grande demais (%lu)", name,
-            static_cast<unsigned long>(size));
-    void *dst = reinterpret_cast<void *>(SlotAddress(victim));
+    assertf(rom && size > 16, "DDSOM: grupo de codigo frio %s ausente", name);
+    auto *dst = reinterpret_cast<uint8_t *>(SlotAddress(victim));
     const uint32_t start = TICKS_READ();
     g_slot[victim] = Slot{};
     ForgetDispatch(); // (antes de sobrescrever: nada mais aponta para o grupo antigo)
-    data_cache_hit_writeback_invalidate(dst, size);
-    dma_read(dst, rom, (size + 1) & ~1u);
-    data_cache_hit_invalidate(dst, size);
-    inst_cache_hit_invalidate(dst, size);
+    alignas(16) static uint32_t head[4], fix[2048];
+    auto fetch = [](void *to, pi_addr_t from, uint32_t bytes) {
+        data_cache_hit_writeback_invalidate(to, (bytes + 15) & ~15u);
+        dma_read(to, from, (bytes + 1) & ~1u);
+        data_cache_hit_invalidate(to, (bytes + 15) & ~15u);
+    };
+    fetch(head, rom, sizeof head);
+    assertf(head[0] == 0x434F4C44 && head[1] <= kSlotBytes, "DDSOM: grupo de codigo frio %s grande demais (%lu)", name,
+            static_cast<unsigned long>(head[1]));
+    fetch(dst, rom + sizeof head, head[1]);
+    const uint32_t words = head[2];
+    assertf(words <= sizeof fix / 4, "DDSOM: grupo de codigo frio %s com %lu correcoes", name, static_cast<unsigned long>(words));
+    fetch(fix, rom + sizeof head + head[1], words * 4);
+    Relocate(dst, head[3], fix, words);
+    data_cache_hit_writeback(dst, head[1]);
+    inst_cache_hit_invalidate(dst, head[1]);
     const NativeCode *table = *reinterpret_cast<const NativeCode *const *>(dst);
     g_slot[victim] = Slot{group, ++g_tick, table};
     ++g_loads;
-    debugf("[DDSOM_COLD] load g%02d -> slot %d (%lu bytes, %lu us) for pc=%06lX, loads=%lu\n", group, victim,
+    debugf("[DDSOM_COLD] load g%03d -> slot %d (%lu bytes, %lu us) for pc=%06lX, loads=%lu\n", group, victim,
            static_cast<unsigned long>(size), static_cast<unsigned long>(TICKS_TO_US(TICKS_READ() - start)),
            static_cast<unsigned long>(pc), static_cast<unsigned long>(g_loads));
     const NativeFn fn = Search(*table, pc);

@@ -18,3 +18,5 @@ frame_data.csv
 *.wav64
 port_n64/build/
 
+tools/pc/joga
+tools/pc/explora

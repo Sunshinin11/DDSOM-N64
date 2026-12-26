@@ -17,18 +17,16 @@ inline uint8_t CartByte(const uint8_t *p) {
 }
 
 #ifdef CPS2RECOMP_N64
+// Uma tabela com o endereco na RAM de cada pagina do arquivo (nulo: ainda no cartucho): achar uma pagina e uma leitura.
+// As paginas entram em rodizio; com 256 KB para os dados quase nada volta a ser lido dentro de uma fase.
 struct RomCache {
-    static constexpr uint32_t kPageBits = 9, kPage = 1u << kPageBits, kSlots = 128; // 128 paginas de 512 bytes (64 KB)
-    static constexpr uint32_t kWays = 4, kMaxSets = kSlots / kWays;
-    uint32_t pi = 0;              // endereco PI do arquivo no cartucho
-    uint32_t size = 0, setMask = kMaxSets - 1;
-    uint8_t *data = nullptr;      // (setMask + 1) * kWays * kPage bytes
-    uint32_t tag[kMaxSets][kWays] = {}; // pagina + 1 (0: vazio)
-    uint8_t mru[kMaxSets] = {};
-    uint8_t hand[kMaxSets] = {};
-    uint32_t lastPage = UINT32_MAX;
-    const uint8_t *lastBase = nullptr;
-    uint32_t reads = 0, misses = 0;
+    static constexpr uint32_t kPageBits = 9, kPage = 1u << kPageBits;
+    const uint8_t **map = nullptr; // (por pagina do arquivo)
+    uint32_t pi = 0;               // endereco PI do arquivo no cartucho
+    uint32_t size = 0, slots = 0, hand = 0;
+    uint8_t *data = nullptr;       // slots * kPage bytes
+    uint32_t *held = nullptr;      // (por lugar: a pagina que esta nele + 1; 0: vazio)
+    uint32_t misses = 0;
 };
 // Dados mais usados em posicoes fixas do cache de dados do VR4300 (8 KB, mapeamento direto, indice = endereco & 0x1FF0).
 // Antes a posicao de cada um vinha da ordem do ligador e mudava de um build para outro; quando dois caiam no mesmo indice
@@ -47,15 +45,14 @@ uint8_t *HotArena();
 void *HotPlace(uint32_t bytes, uint32_t index); // (memoria nova cujo comeco cai no indice pedido do cache)
 extern RomCache &g_romData, &g_romOpcodes;
 extern RomCache g_romSamples;
-const uint8_t *RomCacheLookup(RomCache &c, uint32_t address, uint32_t page); // (port_n64/rom_cache.cpp)
+const uint8_t *RomCacheFill(RomCache &c, uint32_t address); // (port_n64/rom_cache.cpp)
 
 inline const uint8_t *RomPtr(RomCache &c, uint32_t address) {
-    const uint32_t page = address >> RomCache::kPageBits;
-    c.reads++;
-    if (__builtin_expect(page == c.lastPage, 1)) {
-        return c.lastBase + (address & (RomCache::kPage - 1));
+    const uint8_t *page = c.map[address >> RomCache::kPageBits];
+    if (__builtin_expect(page != nullptr, 1)) {
+        return page + (address & (RomCache::kPage - 1));
     }
-    return RomCacheLookup(c, address, page);
+    return RomCacheFill(c, address);
 }
 // Uma palavra (endereco par: nunca atravessa uma pagina)
 inline uint32_t RomWord(RomCache &c, uint32_t address) {

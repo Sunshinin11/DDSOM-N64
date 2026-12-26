@@ -474,6 +474,7 @@ PROMOTE_ONLY = None  # (with PROMOTE: only these routine heads; None: all)
 PROMOTE_MAX, PROMOTE_MIN = 6, 3
 CACHE_COUNTER = False  # (with PROMOTE: the block count in locals too)
 NATIVE_TIME = False
+BASE = None  # (register number of a0-a7, its value)
 
 
 def emit_routine(out, head, members, blocks, mem, hooks=(), native_time=False):
@@ -622,6 +623,23 @@ def emit_routine(out, head, members, blocks, mem, hooks=(), native_time=False):
                 out.append("    %s" % go(nxt))
     out.append("}")
     out.append("")
+    if BASE is not None:
+        # A register the program sets once and keeps (--base-register): its value written in place, so that what the
+        # routine reads and writes through it is at a known address (native.h). Not in a routine that changes it, other
+        # than by bringing back what it saved on the stack.
+        import re as _re
+        n, value = BASE
+        body = "\n".join(out[first_line:])
+        plain = _re.sub(r"c\.a\[%d\] = R32\(c, address\);" % n, "", body)
+        if not _re.search(r"c\.a\[%d\]\s*(=(?!=)|\+=|-=|\|=|&=|\^=|<<=|>>=|\+\+|--)|(Set8|Set16|swap)\([^)]*c\.a\[%d\]" % (n, n), plain):
+            parts = _re.split(r"(c\.a\[%d\] = R32\(c, address\);)" % n, body)
+            body = "".join(t if i & 1 else t.replace("c.a[%d]" % n, "BASE_A%d(c, 0x%Xu)" % (n, value)) for i, t in enumerate(parts))
+            out[first_line:] = body.split("\n")
+    if NATIVE_TIME:
+        # (the stack is always in work RAM: checked by the host build)
+        for i in range(first_line, len(out)):
+            if "(c, c.a[7]" in out[i]:
+                out[i] = out[i].replace("R32(c, c.a[7])", "POP32(c, c.a[7])").replace("W32(c, c.a[7], ", "PUSH32(c, c.a[7], ")
     if PROMOTE and (PROMOTE_ONLY is None or head in PROMOTE_ONLY):
         # d0-d7/a0-a7 in locals for the whole routine. The machine's copy is written back only where something else can
         # read it (calls of other routines, hooks, traps, status register changes, leaving), and only the registers the
@@ -696,6 +714,8 @@ def main():
     ap.add_argument("--promote-only", default=None,
                     help="with --promote-regs: only the routines listed in this file (hex addresses, one a line); "
                          "promoting every routine makes the code too big for the N64's memory")
+    ap.add_argument("--base-register", default=None,
+                    help="aN=HEX: an address register the program sets at its start and never changes (checked by the host build)")
     ap.add_argument("--no-tables", action="store_true", help="do not look for jump tables")
     ap.add_argument("--guess", default=None,
                     help="also translate code found by looking at the program (guess.py); the guesses are kept in this file")
@@ -703,6 +723,9 @@ def main():
     ap.add_argument("--cold-out", default=None,
                     help="with --guess: the code found only by guessing goes here, in groups (gNN/), each to be built as a "
                          "module the N64 loads from the ROM when the game first goes there; also writes cold_index.bin")
+    ap.add_argument("--resident", default=None,
+                    help="with --cold-out: the routines that stay in RAM, hottest first (one address a line); every other "
+                         "routine is cold. Without it, what the entries reach stays in RAM")
     ap.add_argument("--cold-test-range", default=None,
                     help="(teste) LO-HI em hex: rotinas que comecam nessa faixa vao para os grupos frios mesmo sendo vistas, "
                          "para exercitar a carga dos grupos numa rota que passa por elas")
@@ -723,6 +746,10 @@ def main():
     global PROMOTE_MAX, PROMOTE_MIN, CACHE_COUNTER, NATIVE_TIME
     PROMOTE_MAX, PROMOTE_MIN = args.promote_max, args.promote_min
     CACHE_COUNTER, NATIVE_TIME = args.cache_counter, args.native_time
+    global BASE
+    if args.base_register:
+        name, value = args.base_register.split("=")
+        BASE = (int(name[1:]), int(value, 16))
     PROMOTE_ONLY = None
     if args.promote_only:
         PROMOTE_ONLY = {int(v.split("#")[0], 16) for v in open(args.promote_only) if v.split("#")[0].strip()}
@@ -830,13 +857,23 @@ def main():
         assert args.guess, "--cold-out needs --guess"
         size = 0
         group = []
+        stays = None
+        if args.resident:
+            stays = {int(l.split()[0], 16): n for n, l in enumerate(open(args.resident)) if l.strip() and l[0] != "#"}
         test_lo, test_hi = (int(v, 16) for v in args.cold_test_range.split("-")) if args.cold_test_range else (0, 0)
         for head, members in sorted(routines, key=lambda r: r[0]):
             forced = test_lo <= head < test_hi
-            if head in hooks or (not forced and any(i.addr in base_insns for m in members for i in blocks[m].insns)):
+            if stays is not None:
+                if head in stays or any(m in hooks for m in members) or head == reset:
+                    continue
+            elif head in hooks or (not forced and any(i.addr in base_insns for m in members for i in blocks[m].insns)):
                 continue
+            count = sum(len(blocks[m].insns) for m in members)
+            if stays is not None and group and size + count > args.cold_group:
+                cold_groups.append(group)
+                group, size = [], 0
             group.append((head, members))
-            size += sum(len(blocks[m].insns) for m in members)
+            size += count
             if size >= args.cold_group:
                 cold_groups.append(group)
                 group, size = [], 0
@@ -846,6 +883,9 @@ def main():
             for head, _ in g:
                 UNIT[head] = n
     resident = [r for r in routines if UNIT.get(r[0], 0) == 0]
+    if args.cold_out and args.resident:
+        # (as mais executadas nos primeiros arquivos, que o Makefile compila para velocidade)
+        resident.sort(key=lambda r: (stays.get(r[0], len(stays)), r[0]))
 
     header = ['// Generated by cps2recomp/tools/recomp.py from the game\'s program. Not for the repository.',
               '#include "native.h"', '#include "native_decl.h"', "",
@@ -899,7 +939,7 @@ def main():
         os.makedirs(args.cold_out)
         index = []
         for n, g in enumerate(cold_groups, 1):
-            gdir = os.path.join(args.cold_out, "g%02d" % n)
+            gdir = os.path.join(args.cold_out, "g%03d" % n)
             os.makedirs(gdir)
             body = list(header)
             parts = []
@@ -930,11 +970,14 @@ def main():
                   "// (no inicio do bloco carregado: onde a tabela esta)",
                   'extern "C" __attribute__((section(".coldhdr"), used)) const cps2recomp::NativeCode *const cold_entry = &cold_table;']
             open(os.path.join(gdir, "cold_table.cpp"), "w").write("\n".join(t) + "\n")
-            index += [(a << 8) | n for a in gorder]
+            index += [(a, n) for a in gorder]
         index.sort()
         with open(os.path.join(args.cold_out, "cold_index.bin"), "wb") as f:
-            for v in index:
-                f.write(v.to_bytes(4, "big"))
+            # (endereco do bloco: 24 bits; grupo: 16 bits; em dois vetores para a busca ler so os enderecos)
+            for a, _ in index:
+                f.write(a.to_bytes(4, "big"))
+            for _, n in index:
+                f.write(n.to_bytes(2, "big"))
         print("recomp: %d cold routines in %d groups (%d blocks) -> %s"
               % (sum(len(g) for g in cold_groups), len(cold_groups), len(index), args.cold_out))
 

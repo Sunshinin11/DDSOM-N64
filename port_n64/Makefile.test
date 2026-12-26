@@ -8,7 +8,7 @@ NATIVE_AUDIO ?= 0
 VIDEO_OPT ?= O2
 # HUD=1: painel de tempos na tela para medir no console (R esconde sprites, C-cima esconde cenarios)
 HUD ?= 0
-ROM_NAME := $(if $(filter 0,$(BENCH_FRAMES)),$(if $(filter 1,$(HUD)),ddsom_native_hud,ddsom_native_playtest),ddsom_bench_$(PROFILE))
+ROM_NAME := $(if $(filter 0,$(BENCH_FRAMES)),$(if $(filter 1,$(HUD)),ddsom_native_hud,ddsom),ddsom_bench_$(PROFILE))
 GEN ?= $(R)/work/ddsom/n64nt
 GENSOUND := $(R)/work/ddsom/n64soundtest
 N64_CXXFLAGS += -std=gnu++20 -Os -DCPS2RECOMP_N64 -DDDSOM_SOUND_115=1 -DDDSOM_NATIVE_BOARD=1 -DDDSOM_NATIVE_TIME=1 -fno-exceptions -Wno-error -fno-strict-aliasing -I$(R)/runtime -I$(R)/machine -I$(GEN)
@@ -39,18 +39,18 @@ all: $(ROM_NAME).z64
 .DEFAULT_GOAL := all
 FS ?= $(if $(filter 1,$(NATIVE_AUDIO)),$(R)/work/ddsom/n64fs_test,$(R)/work/ddsom/n64fs_native)
 # Codigo frio do 68000 (runtime/cold_n64.h): as rotinas que so a decodificacao do programa achou, em grupos que ficam na
-# ROM e vao para uma de duas vagas fixas no topo da RAM quando o jogo entra neles. Cada grupo e ligado para as duas
-# vagas, contra os simbolos do ELF deste ROM (os enderecos do programa mudam de um ROM para outro), entao cada ROM
+# ROM e vao para uma das vagas no topo da RAM quando o jogo entra neles. Cada grupo e ligado uma vez, com a lista do que
+# corrigir quando ele for para outro endereco (tools/cold_reloc.py), contra os simbolos do ELF deste ROM (os enderecos do programa mudam de um ROM para outro), entao cada ROM
 # tem o seu sistema de arquivos: links para os arquivos comuns ($(FS)) e os grupos dele.
 COLD_DIR ?= $(R)/work/ddsom/cold
 COLD_NM = $(N64_GCCPREFIX_TRIPLET)nm
-COLD_GROUPS := $(sort $(notdir $(wildcard $(COLD_DIR)/g[0-9][0-9])))
-COLD_SLOT_BYTES := 0x11000
-COLD_SLOT_ADDR := 0xFFFFFFFF807CE000 0xFFFFFFFF807DF000
+COLD_GROUPS := $(sort $(notdir $(wildcard $(COLD_DIR)/g[0-9][0-9][0-9])))
+COLD_SLOT_BYTES := 0x9000
+COLD_LINK_ADDR := 0xFFFFFFFF80700000
 COLD_FS := $(BUILD_DIR)/fs_$(ROM_NAME)
 COLD_SRCS := $(foreach g,$(COLD_GROUPS),$(wildcard $(COLD_DIR)/$(g)/*.cpp))
 COLD_OBJS := $(patsubst $(COLD_DIR)/%.cpp,$(BUILD_DIR)/cold/%.o,$(COLD_SRCS))
-COLD_BLOBS := $(foreach g,$(COLD_GROUPS),$(COLD_FS)/cold/$(g)_0.bin $(COLD_FS)/cold/$(g)_1.bin)
+COLD_BLOBS := $(foreach g,$(COLD_GROUPS),$(COLD_FS)/cold/$(g).bin)
 COLD_EXTERNS := $(BUILD_DIR)/$(ROM_NAME)_cold.externs
 $(BUILD_DIR)/cold/%.o: $(COLD_DIR)/%.cpp
 	@mkdir -p $(dir $@)
@@ -75,16 +75,18 @@ $(BUILD_DIR)/fs_$(ROM_NAME).stamp: $(shell find $(FS) -type f) $(COLD_FS_LIST)
 $(COLD_FS)/cold/index.bin: $(COLD_DIR)/cold_index.bin $(BUILD_DIR)/fs_$(ROM_NAME).stamp
 	@mkdir -p $(dir $@)
 	cp $< $@
+$(BUILD_DIR)/cold/cold.ld: cold.ld.in Makefile.test
+	@mkdir -p $(dir $@)
+	sed -e 's/@ADDR@/$(COLD_LINK_ADDR)/' -e 's/@SLOT@/$(COLD_SLOT_BYTES)/' cold.ld.in > $@
 define COLD_GROUP
-$(COLD_FS)/cold/$(1)_$(2).bin: $(filter $(BUILD_DIR)/cold/$(1)/%,$(COLD_OBJS)) $(BUILD_DIR)/$(ROM_NAME).elf cold.ld.in $(BUILD_DIR)/fs_$(ROM_NAME).stamp
+$(COLD_FS)/cold/$(1).bin: $(filter $(BUILD_DIR)/cold/$(1)/%,$(COLD_OBJS)) $(BUILD_DIR)/$(ROM_NAME).elf $(BUILD_DIR)/cold/cold.ld $(BUILD_DIR)/fs_$(ROM_NAME).stamp $(R)/tools/cold_reloc.py
 	@mkdir -p $$(dir $$@)
 	@echo "    [COLDLD] $$@"
-	sed -e 's/@ADDR@/$(3)/' -e 's/@SLOT@/$(COLD_SLOT_BYTES)/' cold.ld.in > $(BUILD_DIR)/cold/$(1)_$(2).ld
-	$(N64_LD) -G 0 --gc-sections --no-undefined -T $(BUILD_DIR)/cold/$(1)_$(2).ld -R $(BUILD_DIR)/$(ROM_NAME).elf \
-		-o $(BUILD_DIR)/cold/$(1)_$(2).elf $(filter $(BUILD_DIR)/cold/$(1)/%,$(COLD_OBJS))
-	$(N64_OBJCOPY) -O binary -j .cold $(BUILD_DIR)/cold/$(1)_$(2).elf $$@
+	@$(N64_LD) -G 0 --gc-sections --no-undefined --emit-relocs -T $(BUILD_DIR)/cold/cold.ld -R $(BUILD_DIR)/$(ROM_NAME).elf \
+		-o $(BUILD_DIR)/cold/$(1).elf $(filter $(BUILD_DIR)/cold/$(1)/%,$(COLD_OBJS))
+	@python3 $(R)/tools/cold_reloc.py $(BUILD_DIR)/cold/$(1).elf $$@
 endef
-$(foreach g,$(COLD_GROUPS),$(eval $(call COLD_GROUP,$(g),0,$(word 1,$(COLD_SLOT_ADDR))))$(eval $(call COLD_GROUP,$(g),1,$(word 2,$(COLD_SLOT_ADDR)))))
+$(foreach g,$(COLD_GROUPS),$(eval $(call COLD_GROUP,$(g))))
 ifneq ($(COLD_GROUPS),)
 N64_MKDFS_ROOT = $(COLD_FS)
 $(BUILD_DIR)/$(ROM_NAME).dfs: $(BUILD_DIR)/fs_$(ROM_NAME).stamp $(COLD_FS)/cold/index.bin $(COLD_BLOBS)
@@ -95,7 +97,7 @@ endif
 -include $(COLD_OBJS:.o=.d)
 $(BUILD_DIR)/$(ROM_NAME).dfs: $(shell find $(FS) -type f)
 $(BUILD_DIR)/$(ROM_NAME).elf: $(OBJS) $(wildcard $(HOT_LD)) $(VARIANT_FILE)
-$(ROM_NAME).z64: N64_ROM_TITLE = "DDSOM Native Test"
+$(ROM_NAME).z64: N64_ROM_TITLE = "DD Shadow Mystara"
 $(ROM_NAME).z64: N64_ROM_SAVETYPE = eeprom4k
 $(ROM_NAME).z64: $(BUILD_DIR)/$(ROM_NAME).dfs
 $(RDP_OBJ): rdp_video.cpp
@@ -110,12 +112,11 @@ $(SELECT_OBJ): audio_select.cpp
 $(OBJS): Makefile.test
 -include $(OBJS:.o=.d)
 $(BUILD_DIR)/recomp.o $(BUILD_DIR)/rom_cache.o $(BUILD_DIR)/board.o $(BUILD_DIR)/lift_sprites.o: N64_CXXFLAGS += -O2
-$(BUILD_DIR)/audio_native.o $(BUILD_DIR)/sound_ei.o $(BUILD_DIR)/recomp_z80.o $(BUILD_DIR)/z80.o $(filter $(BUILD_DIR)/z80_%,$(OBJS)) $(BUILD_DIR)/native_004.o $(BUILD_DIR)/native_048.o $(BUILD_DIR)/m68k.o: N64_CXXFLAGS += -O2 -flto
-# Os arquivos de codigo gerado mais quentes no perfil de combate (port_n64/arquivos_quentes.py): acesso a RAM de
-# trabalho embutido (runtime/native.h, DDSOM_FAST_RAM); os outros continuam como estao, para o executavel caber na RAM
-# (cada arquivo com a RAM embutida cresce ~55 KB de codigo; com seis, faltou RAM para o cache dos cenarios)
-HOT_NATIVE := $(addprefix $(BUILD_DIR)/,native_023.o native_009.o)
-$(HOT_NATIVE): N64_CXXFLAGS += -DDDSOM_FAST_RAM
+$(BUILD_DIR)/audio_native.o $(BUILD_DIR)/sound_ei.o $(BUILD_DIR)/recomp_z80.o $(BUILD_DIR)/z80.o $(filter $(BUILD_DIR)/z80_%,$(OBJS)) $(BUILD_DIR)/m68k.o: N64_CXXFLAGS += -O2 -flto
+# Os arquivos de codigo gerado mais quentes (recomp.py escreve as rotinas residentes da mais para a menos executada):
+# -O2 e acesso a RAM de trabalho embutido (runtime/native.h, DDSOM_FAST_RAM); os outros continuam pequenos
+HOT_NATIVE ?= $(addprefix $(BUILD_DIR)/,$(foreach n,0 1 2 3 4 5,native_00$(n).o))
+$(HOT_NATIVE): N64_CXXFLAGS += -DDDSOM_FAST_RAM -O2
 # (medicao: arquivos extras com a RAM embutida e/ou -O2, ex. make FAST_NATIVE="native_000.o" O2_NATIVE="native_023.o")
 $(addprefix $(BUILD_DIR)/,$(FAST_NATIVE)): N64_CXXFLAGS += -DDDSOM_FAST_RAM
 $(addprefix $(BUILD_DIR)/,$(O2_NATIVE)): N64_CXXFLAGS += -O2

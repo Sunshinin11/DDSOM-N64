@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Codigo frio do 68000 no N64: as rotinas que so a decodificacao do programa achou (tools/recomp.py --cold-out),
-// traduzidas e compiladas como o resto, mas guardadas na ROM em grupos. Nao cabem todas na RAM, entao cada grupo vai
-// para uma de duas vagas fixas no topo da RAM quando o jogo entra nele pela primeira vez (DMA da ROM, sem heap e sem
-// relocacao: cada grupo foi ligado para o endereco de cada vaga). Codigo nativo sempre; nada e interpretado.
+// Codigo frio do 68000 no N64: as rotinas que nao estao na lista das residentes (port_n64/resident.txt), traduzidas e
+// compiladas como o resto, mas guardadas na ROM em grupos. Nao cabem todas na RAM, entao cada grupo vai para uma das
+// vagas do topo da RAM quando o jogo entra nele (DMA da ROM, sem heap, e os enderecos corrigidos para a vaga pela
+// lista que tools/cold_reloc.py deixou no arquivo). Codigo nativo sempre; nada e interpretado.
 #pragma once
 #include <cstdint>
 #include "native.h"
 
 namespace cps2recomp::cold {
 
-constexpr uint32_t kSlots = 2;
-constexpr uint32_t kSlotBytes = 0x11000;                     // 68 KB por vaga (o maior grupo tem ~65 KB; o build confere)
+constexpr uint32_t kSlots = 20;                              // (com duas o jogo recarregava seis grupos por quadro nas fases do meio)
+constexpr uint32_t kSlotBytes = 0x9000;                      // 36 KB por vaga (o build confere o tamanho dos grupos)
 constexpr uint32_t kArenaBytes = kSlots * kSlotBytes;
 constexpr uint32_t kStackBytes = 0x10000;                    // (a pilha que a libdragon guarda no topo da RAM)
 constexpr uint32_t kArena = 0x80800000u - kStackBytes - kArenaBytes; // 8 MB com o Expansion Pak (obrigatorio)

@@ -1,58 +1,76 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""port_n64/hot.ld a partir do perfil por amostragem ([DDSOM_SAMPLE] de uma ROM de medicao) e do ELF dela.
+"""port_n64/hot.ld from profiles of the running ROM: the functions that run most, side by side in memory.
 
-    python3 tools/hot_layout.py LOG ELF > port_n64/hot.ld
+    python3 tools/hot_layout.py ROM.elf PROFILE [PROFILE ...] > port_n64/hot.ld
 
-O cache de instrucoes do VR4300 tem 16 KB e mapeamento direto: duas funcoes cujo endereco difere de um multiplo de
-16 KB disputam as mesmas linhas. As funcoes mais quentes (mais amostras por byte de codigo) vao juntas no comeco do
-.text, ate somarem 16 KB: entre elas nao ha conflito (o Tomb Raider 64 mediu 1,6 a 1,9 ms por quadro com isso).
-O resultado e um --section-ordering-file (o Makefile.test o passa ao ligador quando existe)."""
+A profile is a text file of lines "address cycles count" (one per instruction address, hexadecimal; the ares-64 test runner writes
+them). Every profile weighs the same.
+
+The VR4300 has a 16 KB direct-mapped instruction cache: two functions whose addresses differ by a multiple of 16 KB push
+each other out. A frame has two phases that do not interleave (the game's logic, then the drawing), so the hot code goes
+in two contiguous groups of up to 16 KB: inside a group nothing collides. What is left follows, hottest first.
+"""
 import bisect
+import collections
+import os
 import re
 import subprocess
 import sys
 
 BUDGET = 16 * 1024
+TAIL = 96 * 1024
+PREFIX = os.path.join(os.environ.get("N64_INST", "/opt/libdragon"), "bin", "mips64-elf-")
+# (idle waiting, or only in measuring ROMs)
+SKIP = re.compile(r"printf|strlen|wctomb|isviewer|debugf|^main$|Report|display_try_get|get_ticks|^_start|__ss")
+RENDER = re.compile(r"rdp_video\.cpp|/rdpq/|rspq|surface\.c|display\.c")
 
 
 def main():
-    log, elf = sys.argv[1], sys.argv[2]
-    nm = subprocess.run(["/opt/libdragon-gta/bin/mips64-elf-nm", "-n", "-S", "--defined-only", elf],
-                        capture_output=True, text=True).stdout
-    syms = []
-    for line in nm.splitlines():
-        parts = line.split()
-        if len(parts) == 4 and parts[2] in "TtWw":
-            syms.append((int(parts[0], 16) & 0xFFFFFFFF, int(parts[1], 16), parts[3]))
-    syms.sort()
-    addrs = [a for a, _, _ in syms]
-    hits = {}
-    for line in open(log, "rb").read().decode("latin-1").splitlines():
-        m = re.search(r"\[DDSOM_SAMPLE\] addr=([0-9a-f]+) count=(\d+)", line)
-        if not m:
-            continue
-        a, n = int(m.group(1), 16), int(m.group(2))
-        i = bisect.bisect_right(addrs, a) - 1
-        if i < 0 or a >= syms[i][0] + max(syms[i][1], 64):
-            continue
-        hits[i] = hits.get(i, 0) + n
-    # (o que so existe nas ROMs de medicao: o texto do log e os dumps de imagem)
-    skip = re.compile(r"printf|vfprintf|strlen|wctomb|io_write|isviewer|debugf|^main$|Report|Sample")
-    ranked = sorted((i for i in hits if not skip.search(syms[i][2])), key=lambda i: -hits[i] / max(syms[i][1], 32))
-    total, chosen = 0, []
-    for i in ranked:
-        size = syms[i][1]
-        if size == 0 or size > 4096 or total + size > BUDGET:
-            continue
-        chosen.append(syms[i][2])
-        total += (size + 31) & ~31  # (-falign-functions=32)
+    elf, profiles = sys.argv[1], sys.argv[2:]
+    funcs = []
+    for line in subprocess.run([PREFIX + "nm", "-S", "--defined-only", elf], capture_output=True, text=True).stdout.splitlines():
+        p = line.split()
+        if len(p) == 4 and p[2] in "TtWw":
+            funcs.append((int(p[0], 16) & 0xFFFFFFFF, int(p[1], 16), p[3]))
+    funcs.sort()
+    starts = [f[0] for f in funcs]
+    weight = collections.Counter()
+    for path in profiles:
+        mine, total = collections.Counter(), 0
+        for line in open(path):
+            p = line.split()
+            if len(p) < 2:
+                continue
+            at, n = int(p[0], 16) & 0xFFFFFFFF, int(p[1])
+            i = bisect.bisect_right(starts, at) - 1
+            if i >= 0 and at < funcs[i][0] + funcs[i][1]:
+                mine[i] += n
+                total += n
+        for i, n in mine.items():
+            weight[i] += n / total
+    cand = [i for i in weight if funcs[i][1] and not SKIP.search(funcs[i][2])]
+    files = subprocess.run([PREFIX + "addr2line", "-e", elf] + ["%x" % funcs[i][0] for i in cand], capture_output=True,
+                           text=True).stdout.splitlines()
+    group = {i: "render" if RENDER.search(f) else "logic" for i, f in zip(cand, files)}
+    out, used = {"render": [], "logic": [], "rest": []}, collections.Counter()
+    for i in sorted(cand, key=lambda i: -weight[i] / max(funcs[i][1], 64)):
+        size = (funcs[i][1] + 31) & ~31  # (-falign-functions=32)
+        g = group[i]
+        if size > BUDGET // 2 or used[g] + size > BUDGET:
+            g = "rest"
+            if used[g] + size > TAIL:
+                continue
+        out[g].append(i)
+        used[g] += size
     print(".text : {")
-    for name in chosen:
-        print("  *(.text.%s)" % name)
+    for g in ("render", "logic", "rest"):
+        print("  /* %s: %d funcoes, %d bytes */" % (g, len(out[g]), used[g]))
+        for i in out[g]:
+            print("  *(.text.%s)" % funcs[i][2])
     print("}")
-    print("// %d funcoes, %d bytes" % (len(chosen), total), file=sys.stderr)
+    whole = sum(weight.values())
+    print({g: "%d bytes, %.0f%% do tempo" % (used[g], 100 * sum(weight[i] for i in out[g]) / whole) for g in out}, file=sys.stderr)
 
 
-if __name__ == "__main__":
-    main()
+main()

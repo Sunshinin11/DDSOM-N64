@@ -8,6 +8,9 @@
 #include <cstdint>
 
 namespace cps2recomp {
+#ifdef CPS2RECOMP_N64
+namespace native { extern uint8_t g_workRam[0x10000]; }
+#endif
 
 // Botoes de um jogador (o mesmo arranjo das linhas da placa)
 enum PadBit : uint16_t {
@@ -20,7 +23,11 @@ struct NativeBoard final : M68KBus {
     M68K cpu{*this};
 
     // Memoria do jogo
+#ifdef CPS2RECOMP_N64
+    uint8_t (&ram)[0x10000] = native::g_workRam; // FF0000-FFFFFF (num lugar fixo: native.h, KNOWN_RAM)
+#else
     alignas(16) uint8_t ram[0x10000];          // FF0000-FFFFFF
+#endif
     alignas(16) uint8_t videoRam[0x30000];     // 900000-92FFFF: mapas de tiles, paleta, tabela de scroll por linha
     alignas(16) uint8_t objectRam[2][0x2000];  // 700000 (banco escrito) e 708000 (o outro)
     alignas(16) uint8_t extraRam[0x4000];      // 660000-663FFF
@@ -58,7 +65,7 @@ struct NativeBoard final : M68KBus {
     bool schedulerPassSeen=false,schedulerWorked=false;
     bool optimizePolling=false,pollValid=false;
     // The scheduler's passes seen since the frame's phase began, the registers each began with and what it wrote
-    unsigned passRun=0;uint32_t passState[18]={},passWrites=0,passHashNow=0;
+    unsigned passRun=0;uint32_t passState[18]={},passWrites=0;
     uint64_t pollBudget=0,pollCycles=0,pollSkipped=0;
     uint32_t pollState[18]={};
     void RunFrame(M68K::Mode mode=M68K::Mode::Native); // um frame do jogo: a logica ate ficar ociosa, o vblank, e de novo ate ficar ociosa
