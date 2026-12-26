@@ -1,5 +1,7 @@
 # Dungeons & Dragons: Shadow over Mystara for Nintendo 64
 
+![Version](https://img.shields.io/badge/version-1.0.1-c8102e) ![Platform](https://img.shields.io/badge/platform-Nintendo%2064-2b2b2b) ![SDK](https://img.shields.io/badge/SDK-libdragon-e03c31) ![Expansion Pak](https://img.shields.io/badge/Expansion%20Pak-required-b8860b) ![Players](https://img.shields.io/badge/players-1%20to%204-1f6feb) ![ROM](https://img.shields.io/badge/ROM-not%20included-52525b) ![License](https://img.shields.io/badge/license-GPL--3.0-2e7d32)
+
 [🇧🇷 Português](README.md) | 🇺🇸 English
 
 Native port of the Capcom arcade game (CPS-2) to the Nintendo 64. The 68000 program is recompiled to MIPS and the graphics are drawn by the RDP with custom microcode. Up to 4 players.

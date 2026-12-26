@@ -1,5 +1,7 @@
 # Dungeons & Dragons: Shadow over Mystara para Nintendo 64
 
+![Versão](https://img.shields.io/badge/vers%C3%A3o-1.0.1-c8102e) ![Plataforma](https://img.shields.io/badge/plataforma-Nintendo%2064-2b2b2b) ![SDK](https://img.shields.io/badge/SDK-libdragon-e03c31) ![Expansion Pak](https://img.shields.io/badge/Expansion%20Pak-necess%C3%A1rio-b8860b) ![Jogadores](https://img.shields.io/badge/jogadores-1%20a%204-1f6feb) ![ROM](https://img.shields.io/badge/ROM-n%C3%A3o%20inclusa-52525b) ![Licença](https://img.shields.io/badge/licen%C3%A7a-GPL--3.0-2e7d32)
+
 🇧🇷 Português | [🇺🇸 English](#english)
 
 Port nativo do arcade da Capcom (CPS-2) para o Nintendo 64. O programa do 68000 é recompilado para MIPS e os gráficos são desenhados pelo RDP com microcódigo próprio. Até 4 jogadores.
@@ -70,6 +72,8 @@ Sai `port_n64/ddsom.z64`. As medições usaram a libdragon com `RSPQ_DEBUG 0`.
 Mais: [histórico técnico](docs/HISTORICO.md) e [simulador do PC](tools/pc/README.md).
 
 ## English
+
+![Version](https://img.shields.io/badge/version-1.0.1-c8102e) ![Platform](https://img.shields.io/badge/platform-Nintendo%2064-2b2b2b) ![SDK](https://img.shields.io/badge/SDK-libdragon-e03c31) ![Expansion Pak](https://img.shields.io/badge/Expansion%20Pak-required-b8860b) ![Players](https://img.shields.io/badge/players-1%20to%204-1f6feb) ![ROM](https://img.shields.io/badge/ROM-not%20included-52525b) ![License](https://img.shields.io/badge/license-GPL--3.0-2e7d32)
 
 **Native port of the Capcom arcade game (CPS-2) to the Nintendo 64.** The 68000 program is recompiled to MIPS and the graphics are drawn by the RDP with custom microcode. Up to 4 players.
 
