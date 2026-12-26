@@ -33,7 +33,7 @@ MAIN_OBJ := $(BUILD_DIR)/main_p$(PROFILE)_b$(BENCH_FRAMES)_h$(HUD)$(if $(SAMPLE_
 VARIANT_FILE := $(BUILD_DIR)/$(ROM_NAME).variant
 $(shell mkdir -p $(BUILD_DIR); echo '$(PROFILE) $(BENCH_FRAMES) $(HUD) $(SAMPLE_FROM) $(DRAW_ALL) $(DDSOM_EXTRA) $(FAST_NATIVE) $(O2_NATIVE)' | cmp -s - $(VARIANT_FILE) || echo '$(PROFILE) $(BENCH_FRAMES) $(HUD) $(SAMPLE_FROM) $(DRAW_ALL) $(DDSOM_EXTRA) $(FAST_NATIVE) $(O2_NATIVE)' > $(VARIANT_FILE))
 SELECT_OBJ := $(BUILD_DIR)/audio_select_n$(NATIVE_AUDIO).o
-OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(notdir $(SRCS))) $(MAIN_OBJ) $(SELECT_OBJ) $(RDP_OBJ) $(BUILD_DIR)/rsp_tiles.o
+OBJS := $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(notdir $(SRCS))) $(MAIN_OBJ) $(SELECT_OBJ) $(RDP_OBJ) $(BUILD_DIR)/rsp_tiles.o $(BUILD_DIR)/logo_n64.o
 vpath %.cpp . $(R)/machine $(R)/runtime $(R)/sound $(GEN) $(GENSOUND)
 all: $(ROM_NAME).z64
 .DEFAULT_GOAL := all
@@ -78,6 +78,11 @@ $(COLD_FS)/cold/index.bin: $(COLD_DIR)/cold_index.bin $(BUILD_DIR)/fs_$(ROM_NAME
 $(BUILD_DIR)/cold/cold.ld: cold.ld.in Makefile.test
 	@mkdir -p $(dir $@)
 	sed -e 's/@ADDR@/$(COLD_LINK_ADDR)/' -e 's/@SLOT@/$(COLD_SLOT_BYTES)/' cold.ld.in > $@
+# (abertura da libdragon: logo_n64.c)
+INTRO := $(patsubst %,$(COLD_FS)/intro/dragon%.sprite,1 2 3 4)
+$(COLD_FS)/intro/%.sprite: intro/%.png $(BUILD_DIR)/fs_$(ROM_NAME).stamp
+	@mkdir -p $(dir $@)
+	$(N64_MKSPRITE) -f I8 -o $(dir $@) $<
 define COLD_GROUP
 $(COLD_FS)/cold/$(1).bin: $(filter $(BUILD_DIR)/cold/$(1)/%,$(COLD_OBJS)) $(BUILD_DIR)/$(ROM_NAME).elf $(BUILD_DIR)/cold/cold.ld $(BUILD_DIR)/fs_$(ROM_NAME).stamp $(R)/tools/cold_reloc.py
 	@mkdir -p $$(dir $$@)
@@ -89,7 +94,7 @@ endef
 $(foreach g,$(COLD_GROUPS),$(eval $(call COLD_GROUP,$(g))))
 ifneq ($(COLD_GROUPS),)
 N64_MKDFS_ROOT = $(COLD_FS)
-$(BUILD_DIR)/$(ROM_NAME).dfs: $(BUILD_DIR)/fs_$(ROM_NAME).stamp $(COLD_FS)/cold/index.bin $(COLD_BLOBS)
+$(BUILD_DIR)/$(ROM_NAME).dfs: $(BUILD_DIR)/fs_$(ROM_NAME).stamp $(COLD_FS)/cold/index.bin $(COLD_BLOBS) $(INTRO)
 $(BUILD_DIR)/$(ROM_NAME).elf: $(COLD_EXTERNS)
 else
 N64_MKDFS_ROOT = $(FS)

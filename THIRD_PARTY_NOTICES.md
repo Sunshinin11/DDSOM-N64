@@ -58,6 +58,11 @@ The arcade timing (`machine/machine.cpp`, `LineDma`; `machine/m68k.h`, `busWait`
 after Loic Petit's study of the DL-1827, and the CPS-A's DMA as jotego measured it. No code of it is here; the rules
 were written again from reading it and from simulating it, and checked against the simulation.
 
+### libdragon opening logo (MIT)
+
+`port_n64/logo_n64.c` and `port_n64/intro/` are the dragon logo animation from the N64brew-GameJam2024 repository,
+Copyright (c) 2024 N64brew, by way of lambertjamesd/n64brew2025. The licence is at the top of `logo_n64.c`.
+
 ### wiiparty-recomp (GPL-3.0-or-later) and recomp-common (GPL-3.0)
 
 `recomp-common/` is a copy of [recomp-common](https://github.com/tmcleroy/recomp-common) (the

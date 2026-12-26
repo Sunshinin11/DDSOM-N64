@@ -166,6 +166,7 @@ namespace {
 static bool g_layoutPending = false;
 namespace cps2recomp { void RdpVideoLayout(); }
 #endif
+extern "C" void ddsom_play_intro_logo(void); // (logo_n64.c)
 int main() {
     // A pilha comeca no topo da RAM (posto pelo boot) e a parte quente dela fica de ~0 a 1,7 KB abaixo deste quadro do
     // main; sem nada feito, caia nos mesmos indices do cache de dados que g_pool16, g_romData e os registradores do 68000,
@@ -195,6 +196,10 @@ int main() {
     dfs_init(DFS_DEFAULT_LOCATION);
     // (antes do display: as vagas do codigo frio ficam num endereco fixo no topo da RAM, para o qual os grupos foram ligados)
     cps2recomp::cold::Init();
+    joypad_init();
+#if DDSOM_PROFILE == 0 && !defined(DDSOM_BOARD_SNAP) // (so na ROM de jogar: as de medicao vao direto ao jogo)
+    ddsom_play_intro_logo();
+#endif
     resolution_t res = {};
     res.width = 384;
     res.height = 240;
@@ -204,7 +209,6 @@ int main() {
     display_init(res, DEPTH_16_BPP, 3, GAMMA_NONE, FILTERS_RESAMPLE);
     rdpq_init();
     if constexpr (DDSOM_PROFILE == 9) rdpq_debug_start();
-    joypad_init();
     register_VI_handler(OnVblank);
     debugf("[DDSOM_BUILD_PROFILE] profile=%d benchmark_frames=%d\n",DDSOM_PROFILE,DDSOM_BENCH_FRAMES);
     Status("iniciando");
