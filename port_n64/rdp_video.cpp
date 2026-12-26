@@ -166,7 +166,7 @@ namespace {
     // prioridade (p0, p1, p2) ficam juntos numa linha de 16 bytes do cache de dados. Antes eram 4 matrizes separadas e
     // cada linha de 16 pixels de um sprite custava 4 recargas do cache (8 KB) em vez de 1 (cena do fogo: ~80 KB lidos por quadro).
     struct MaskCell { uint32_t c, p[3]; };
-    alignas(16) MaskCell g_mask[kH][kW/32];
+    alignas(64) MaskCell g_mask[kH][kW/32]; // (64: tambem serve de Z-buffer, e o RDP exige)
     constexpr unsigned kMaskStride = sizeof(MaskCell) / sizeof(uint32_t); // (palavras entre dois grupos de 32 pixels)
     inline uint32_t *ClaimRow(int y) { return &g_mask[y][0].c; }
     inline uint32_t *PriorityRow(unsigned k, int y) { return &g_mask[y][0].p[k]; }
@@ -986,7 +986,9 @@ struct N64Video {
         const int W = m.cols << m.shift, H = m.rows << m.shift;
         while (x0 < x1) {
             int s = int((sx + uint32_t(x0)) & uint32_t(W - 1));
-            const int w = std::min(x1 - x0, W - s), half = s >= 512 ? 1 : 0, pitch = (w * 2 + 7) / 8;
+            const int w = std::min(x1 - x0, W - s), half = s >= 512 ? 1 : 0;
+            // (a carga comeca em multiplo de 8 bytes: o RDP pode travar com linhas longas que comecam 2, 4 ou 6 bytes adiante)
+            const int skew = s & 3, pitch = ((w + skew) * 2 + 7) / 8;
             const int lines = 512 / pitch; // (a TMEM tem 512 palavras de 8 bytes)
             assertf(g_copyUsed + 6 + unsigned((y1 - y0) / lines + 3) * 10 <= kCopyWords, "lista de copias dos cenarios cheia");
             uint32_t *c = g_copyList + g_copyUsed;
@@ -1002,7 +1004,7 @@ struct N64Video {
                 const int t = int((sy + uint32_t(y)) & uint32_t(H - 1)), h = std::min(std::min(y1 - y, H - t), lines);
                 *c++ = 0xE6000000; *c++ = 0;                                                  // SYNC_LOAD
                 *c++ = 0xE8000000; *c++ = 0;                                                  // SYNC_TILE
-                *c++ = 0xF4000000 | uint32_t(s * 4) << 12 | uint32_t(t * 4);                 // LOAD_TILE
+                *c++ = 0xF4000000 | uint32_t((s - skew) * 4) << 12 | uint32_t(t * 4);        // LOAD_TILE
                 *c++ = uint32_t((s + w - 1) * 4) << 12 | uint32_t((t + h - 1) * 4);
                 *c++ = 0xE4000000 | uint32_t((x0 + w - 1) * 4) << 12 | uint32_t((kTop + y + h - 1) * 4); // TEXTURE_RECTANGLE
                 *c++ = uint32_t(x0 * 4) << 12 | uint32_t((kTop + y) * 4);

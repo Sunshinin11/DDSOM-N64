@@ -104,7 +104,7 @@ DDT_SyncLoad:
     beqz t9, 1f
     xori t8, t8, 0x100
     sw t8, %lo(DDT_USED)
-    lui t9, 0x3100
+    lui t9, 0x2600              # SYNC_LOAD (era 0x3100, que o RDP ignora: a carga trocava a TMEM ainda em uso)
     emit8 t9, zero
 1:  jr ra
     nop
