@@ -297,12 +297,19 @@ namespace {
     }
 
     void ListFlush();
+    void ResetGpuState();
+    const surface_t *g_part = nullptr; // (a imagem de cenario que esta sendo desenhada, se for o caso)
     void ReclaimTiles() {
 #ifdef CPS2RECOMP_N64
         ListFlush(); // (os tiles da lista leem posicoes dos depositos: vao antes)
         ddsom::AudioPoll();
         rspq_wait();
         g_doneSeg = g_frame++;
+        if (g_part) { // (no meio de uma imagem de cenario: o RDP retoma com alvo, modo e corte mandados de novo)
+            rdpq_set_color_image(g_part);
+            ResetGpuState();
+            rdpq_set_scissor(0, 0, g_part->width, g_part->height);
+        }
 #endif
     }
     __attribute__((noinline)) void TileDma(void *dst, uint32_t pi, uint32_t n) { dma_read(dst, pi, n); }
@@ -904,6 +911,7 @@ struct N64Video {
             rdpq_set_scissor(0, 0, part.width, part.height);
             rdpq_set_mode_fill(RGBA32(0, 0, 0, 0));
             const int firstColumn = h << halfShift;
+            g_part = &part;
             for (unsigned i = 0; i < n;) { // (celulas vizinhas na lista, num retangulo so)
                 const unsigned x = cells[i].x, y = cells[i].y;
                 unsigned w = 1;
@@ -924,6 +932,7 @@ struct N64Video {
                 PutTile(Fetch<true>(pool, at), unsigned(which), T, group, x, y, which == 0 ? (cx & 1) * 8 : 0, flipX, flipY);
             }
             ListFlush();
+            g_part = nullptr;
         }
         g_priorityMark = mark;
         g_top = oldTop;
@@ -1870,7 +1879,7 @@ void RdpVideoInit(uint32_t gfxPi, size_t gfxSize, const uint8_t *empty) {
     g_gfxPi = gfxPi;
     g_gfxSize = gfxSize;
     g_empty = empty;
-    g_pool8.Init(64, 512);
+    g_pool8.Init(64, 1024); // (a tela do nome usa 603 num quadro; com 512 o desenho parava no meio para reciclar)
     N64Video::ImageInit();
     g_pool16.Init(128, 1024); // (na entrada dos 6 herois os tiles de sprite nao cabiam em 512 e eram relidos todo quadro)
     g_poolMap.Init(128, 512);
