@@ -1,6 +1,6 @@
 # Dungeons & Dragons: Shadow over Mystara para Nintendo 64
 
-🇧🇷 Português | [🇺🇸 English](README.en.md)
+🇧🇷 Português | [🇺🇸 English](#english)
 
 Port nativo do arcade da Capcom (CPS-2) para o Nintendo 64. O programa do 68000 é recompilado para MIPS e os gráficos são desenhados pelo RDP com microcódigo próprio. Até 4 jogadores.
 
@@ -68,6 +68,21 @@ make -C port_n64 -j8
 Sai `port_n64/ddsom.z64`. As medições usaram a libdragon com `RSPQ_DEBUG 0`.
 
 Mais: [histórico técnico](docs/HISTORICO.md) e [simulador do PC](tools/pc/README.md).
+
+## English
+
+**Native port of the Capcom arcade game (CPS-2) to the Nintendo 64.** The 68000 program is recompiled to MIPS and the graphics are drawn by the RDP with custom microcode. Up to 4 players.
+
+**What is new in v1.0.1**
+
+- **Stable on console:** no more freezes when the character select opens or a hero is confirmed. Tested on a real Nintendo 64.
+- **Name entry fixed:** no more scrambled graphics after the first stage.
+- **libdragon logo** at power-on (Start skips it).
+- **Honest error screen:** if something stops, it shows the reason instead of "Out of memory".
+
+**What you need:** a Nintendo 64 with the **Expansion Pak** and a flashcart with 4K EEPROM, or the ares emulator, plus your own copy of the European `ddsom` ROM. This repository has no ROM, graphics or sounds.
+
+Controls, how to build and performance numbers: [full README in English](README.en.md).
 
 ## Créditos
 
