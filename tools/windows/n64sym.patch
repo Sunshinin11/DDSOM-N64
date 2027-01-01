@@ -1,0 +1,20 @@
+--- a/tools/n64sym/n64sym.cpp
++++ b/tools/n64sym/n64sym.cpp
+@@ -327,7 +327,7 @@
+ void elf_read_function_symbols(const char *elf, std::unordered_set<uint32_t> &all_functions)
+ {
+     char *cmd = NULL;
+-    asprintf(&cmd, "%sobjdump -t %s", gccprefix_triplet, elf);
++    asprintf(&cmd, "\"\"%sobjdump\" -t %s\"", gccprefix_triplet, elf);
+     verbose(1, "Running: %s\n", cmd);
+     FILE *f = popen(cmd, "r");
+     if (!f) {
+@@ -445,7 +445,7 @@
+ 
+     // Start objdump to parse the disassembly of the ELF file
+     char *cmd = NULL;
+-    asprintf(&cmd, "%sobjdump -d %s", gccprefix_triplet, elf);
++    asprintf(&cmd, "\"\"%sobjdump\" -d %s\"", gccprefix_triplet, elf);
+     verbose(1, "Running: %s\n", cmd);
+     FILE *disasm = popen(cmd, "r");
+     if (!disasm) {

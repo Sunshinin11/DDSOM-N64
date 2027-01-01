@@ -1,6 +1,6 @@
 # Dungeons & Dragons: Shadow over Mystara for Nintendo 64
 
-![Version](https://img.shields.io/badge/version-1.0.1-c8102e) ![Platform](https://img.shields.io/badge/platform-Nintendo%2064-2b2b2b) ![SDK](https://img.shields.io/badge/SDK-libdragon-e03c31) ![Expansion Pak](https://img.shields.io/badge/Expansion%20Pak-required-b8860b) ![Players](https://img.shields.io/badge/players-1%20to%204-1f6feb) ![ROM](https://img.shields.io/badge/ROM-not%20included-52525b) ![License](https://img.shields.io/badge/license-GPL--3.0-2e7d32)
+![Version](https://img.shields.io/badge/version-1.0.2-c8102e) ![Platform](https://img.shields.io/badge/platform-Nintendo%2064-2b2b2b) ![SDK](https://img.shields.io/badge/SDK-libdragon-e03c31) ![Expansion Pak](https://img.shields.io/badge/Expansion%20Pak-required-b8860b) ![Players](https://img.shields.io/badge/players-1%20to%204-1f6feb) ![ROM](https://img.shields.io/badge/ROM-not%20included-52525b) ![License](https://img.shields.io/badge/license-GPL--3.0-2e7d32)
 
 [🇧🇷 Português](README.md) | 🇺🇸 English
 
@@ -13,6 +13,10 @@ Native port of the Capcom arcade game (CPS-2) to the Nintendo 64. The 68000 prog
 | ![Boss with fire](docs/media/fogo.png) | ![Scorpion](docs/media/escorpiao.png) |
 | ![Harpy](docs/media/harpia.png) | ![Shop](docs/media/loja.png) |
 | ![Character select](docs/media/selecao.png) | ![Village](docs/media/vila.png) |
+
+## What is new in v1.0.2
+
+- **ROM builder for Windows:** one click, nothing to install. The game is the same as in v1.0.1.
 
 ## What is new in v1.0.1
 
@@ -57,6 +61,16 @@ Frames per second, measured in ares on the same scenes with the same inputs:
 | C down | Use item or spell |
 | Start | Start |
 | Z | Insert coin |
+
+## Build the ROM on Windows with one click
+
+1. Download `DDSOM-64-ROM-Builder-Windows.zip` from the [releases page](https://github.com/Sunshinin11/DDSOM-N64/releases) and extract everything to a folder.
+2. Put your own arcade ROM in it, `ddsom.zip` (Europe, 960619), with `ddsom.key`.
+3. Run **BUILD ROM.bat**. In about 10 minutes `DDSOM 64.z64` shows up in the same folder.
+
+64-bit Windows 10 or 11. Nothing to install. The package contains neither the ROM nor any game files: the arcade program is translated and compiled on your PC, from your ROM.
+
+The builder lives in `tools/windows`.
 
 ## Building
 
